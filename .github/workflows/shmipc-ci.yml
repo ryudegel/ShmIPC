@@ -68,7 +68,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cmake -B build -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /wd4324 ${{ matrix.extra_flags }}"
+          cmake -B build -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /wd4324 /EHsc ${{ matrix.extra_flags }}"
           cmake --build build --config Release
 
       - name: Run Functional, Mixed, Chaos & Idle Gates
@@ -209,4 +209,63 @@ jobs:
         if: always()
         with:
           name: shmipc-scale-matrix-logs
+          path: perf_logs/
+
+  extended-perf-linux:
+    name: Extended ${{ matrix.pattern }} (${{ matrix.subs }} subs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_scale_matrix) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pattern: [sustained, burst]
+        subs: [1, 20, 40, 80, 100]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release (Linux GCC Native)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror -DSHM_IPC_NO_BOOST"
+          cmake --build build -j
+      - name: Run 13 load levels
+        env:
+          PATTERN: ${{ matrix.pattern }}
+          SUBS: ${{ matrix.subs }}
+        run: |
+          set -euo pipefail
+          mkdir -p perf_logs
+          nproc | tee perf_logs/environment.log
+          df -h /dev/shm | tee -a perf_logs/environment.log
+          failed=0
+          dom=50
+          for n in 100 1000 3000 5000 7000 10000 15000 20000 25000 30000 40000 50000 60000; do
+            log="perf_logs/${PATTERN}_${SUBS}_${n}.log"
+            args=(--role bench --domain "$dom" --subs "$SUBS" --size 1400 --coalesce-us 2000)
+            if [[ "$PATTERN" == sustained ]]; then
+              args+=(--rate "$n" --sustained-seconds 10)
+              runs=1
+            else
+              args+=(--rate 0 --count "$n" --burst-repeats 10)
+              runs=10
+            fi
+            echo "=== $PATTERN subs=$SUBS load=$n ===" | tee "$log"
+            if ./build/shm_ring_test "${args[@]}" 2>&1 | tee -a "$log"; then
+              echo "exit_status=0" | tee -a "$log"
+            else
+              failed=1
+              echo "exit_status=nonzero" | tee -a "$log"
+            fi
+            sed -n 's/^PERF_JSON //p' "$log" > "${log%.log}.jsonl"
+            # Check records without skipping later cases.
+            python3 -c 'import json,sys; d=[json.loads(l) for l in open(sys.argv[1])]; assert len(d)==int(sys.argv[2])+1 and sum(x["test"]=="bench_run" for x in d)==int(sys.argv[2]) and d[-1]["test"]=="bench" and all(x["pass"] for x in d)' \
+              "${log%.log}.jsonl" "$runs" || failed=1
+            dom=$((dom + 1))
+          done
+          exit "$failed"
+      - name: Upload extended performance logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: extended-${{ matrix.pattern }}-${{ matrix.subs }}-logs
           path: perf_logs/

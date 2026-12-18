@@ -82,3 +82,35 @@ cmake --build build --config Release
 
 - [`docs/DESIGN_AND_REVIEW.md`](docs/DESIGN_AND_REVIEW.md): 병목 분석, v3 아키텍처 설계, 15개 항목 코드 리뷰 반영 내역 및 로컬 검증 결과
 - [`docs/GPT_HANDOFF_GUIDE.md`](docs/GPT_HANDOFF_GUIDE.md): GPT를 이용한 GitHub 커밋, GitHub Actions 실행 및 `PERF_JSON` 기반 자동 시험 결과 정리 가이드
+
+### Extended sustained and repeated burst benchmarks
+
+The Linux CI extended matrix uses 1400-byte SHM messages with the existing
+backpressure and doorbell defaults. Each of 1, 20, 40, 80 and 100 subscribers is
+tested at 100, 1000, 3000, 5000, 7000, 10000, 15000, 20000, 25000, 30000,
+40000, 50000 and 60000 messages (per second or per burst).
+
+```sh
+./build/shm_ring_test --role bench --subs 20 --size 1400 --rate 25000 --sustained-seconds 10
+./build/shm_ring_test --role bench --subs 20 --size 1400 --rate 0 --count 25000 --burst-repeats 10
+```
+
+Sustained mode schedules exactly rate × seconds data messages over the target
+window; late publishes are still attempted so integrity and capacity can be
+reported separately. `publish_completed_per_second` contains one bin per
+target second and a final bin for completions after the window.
+`rate_met` means all target messages completed within that window, not that
+every individual bin exactly matched the rate. A false value indicates a
+capacity miss, separate from the zero-loss integrity verdict.
+
+Burst mode keeps the same host, publisher and subscriber processes for all
+repetitions. The next payload starts at least one second after the previous
+payload completes; RUN_END / RUN_START control traffic can occur in that gap.
+Each repetition has a `bench_run` PERF_JSON record, including actual gap,
+publish and all-subscriber completion time, pooled latency and integrity.
+The final `bench` record aggregates counts and pooled latency; its
+`pub_ms` is the sum of active publish times, `all_sub_ms` the longest
+individual run completion time, and CPU/PSS are case-wide.
+Ring occupancy in a per-run record is the cumulative maximum to that point.
+CI retains a separate log and JSONL artifact for every condition, continues
+after failures and marks the job failed on any integrity or missing-record failure.

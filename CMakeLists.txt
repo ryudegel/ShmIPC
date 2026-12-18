@@ -9,6 +9,9 @@ find_package(Threads REQUIRED)
 find_package(Boost QUIET)
 
 add_library(shm_ipc INTERFACE)
+if(MSVC)
+    target_compile_options(shm_ipc INTERFACE /EHsc)
+endif()
 target_include_directories(shm_ipc INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )

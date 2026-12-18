@@ -1169,6 +1169,8 @@ struct Config {
     int         interval_ms= 300;
     int         warmup_ms  = 150;
     int         expect_runs= 0;
+    int         sustained_seconds = 0;
+    int         burst_repeats = 0;
     uint32_t    coalesce_us        = 2000;
     size_t      coalesce_min_peers = 16;
     uint32_t    idle_poll_ms       = 500;
@@ -1214,6 +1216,8 @@ void print_usage(const char* prog) {
         << "  --size <bytes>             Single/chaos message size (default: 1400)\n"
         << "  --count <n>                Single pub message count (default: 10000)\n"
         << "  --rate <msg/s>             Target publish rate, 0=max burst (default: 0)\n"
+        << "  --sustained-seconds <n>   Bench: fixed rate for n seconds (one size)\n"
+        << "  --burst-repeats <n>       Bench: repeat --count at max rate, 1s payload gap\n"
         << "  --subs <n>                 Sub count for bench/chaos/idle (default: 10)\n"
         << "  --pubs <n>                 Initial pub count for chaos (default: 4)\n"
         << "  --hf-pubs <n>              High-freq SHM pubs for mixed test (default: 2)\n"
@@ -1266,6 +1270,8 @@ Config parse_args(int argc, char* argv[]) {
         else if (a == "--duration")           c.duration_s  = std::stoi(need());
         else if (a == "--interval-ms")        c.interval_ms = std::stoi(need());
         else if (a == "--warmup-ms")          c.warmup_ms   = std::stoi(need());
+        else if (a == "--sustained-seconds") c.sustained_seconds = std::stoi(need());
+        else if (a == "--burst-repeats")     c.burst_repeats = std::stoi(need());
         else if (a == "--expect-runs")        c.expect_runs = std::stoi(need());
         else if (a == "--coalesce-us")        c.coalesce_us = static_cast<uint32_t>(std::stoul(need()));
         else if (a == "--coalesce-min-peers") c.coalesce_min_peers = static_cast<size_t>(std::stoul(need()));
@@ -1317,6 +1323,7 @@ struct PubRunRecord {
     uint64_t max_occ      = 0;
     double   api_avg_us   = 0.0;
     double   api_p99_us   = 0.0;
+    std::vector<uint32_t> second_bins; // completed publishes; last bin is late
 };
 
 void write_stats_file(const std::string& path,
@@ -1349,7 +1356,9 @@ void write_stats_file(const std::string& path,
         ofs << "PUBRUN " << pr.run_id << " " << pr.msg_size << " " << pr.count << " "
             << pr.t0_ns << " " << pr.t1_ns << " " << pr.doorbells << " "
             << pr.bp_waits << " " << pr.max_occ << " "
-            << std::fixed << std::setprecision(3) << pr.api_avg_us << " " << pr.api_p99_us << "\n";
+            << std::fixed << std::setprecision(3) << pr.api_avg_us << " " << pr.api_p99_us;
+        for (auto n : pr.second_bins) ofs << " " << n;
+        ofs << "\n";
     }
 
     for (const auto& s : sums) {
@@ -1399,6 +1408,8 @@ ParsedStats load_stats_file(const std::string& path) {
             PubRunRecord pr;
             iss >> pr.run_id >> pr.msg_size >> pr.count >> pr.t0_ns >> pr.t1_ns
                 >> pr.doorbells >> pr.bp_waits >> pr.max_occ >> pr.api_avg_us >> pr.api_p99_us;
+            uint32_t bin = 0;
+            while (iss >> bin) pr.second_bins.push_back(bin);
             ps.pub_runs.push_back(pr);
         } else if (tag == "RUN") {
             LatencySummary s;
@@ -1728,6 +1739,7 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
         }
     } else {
         uint32_t run_id = 1;
+        uint64_t previous_end_ns = 0;
         for (uint32_t sz : cfg.sizes) {
             for (uint32_t cnt : cfg.counts) {
                 if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
@@ -1749,7 +1761,12 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
                 const uint64_t done_before = async_q ? async_q->GetCompletedCount() : 0;
                 LatencyHistogram api_hist;
 
+                if (cfg.burst_repeats > 0 && previous_end_ns > 0) {
+                    pace_until_ns(previous_end_ns + 1000000000ULL);
+                }
                 const uint64_t t0_ns       = steady_now_ns();
+                std::vector<uint32_t> bins;
+                if (cfg.sustained_seconds > 0) bins.resize(static_cast<size_t>(cfg.sustained_seconds) + 1);
                 const uint64_t interval_ns = (cfg.rate > 0) ? (1000000000ULL / cfg.rate) : 0;
                 uint64_t next_ns = t0_ns;
 
@@ -1757,8 +1774,14 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
                     fill_data_packet(pkt, run_id, node.pid(), node.port(),
                                      node.topic_hash(), seq, sz, cnt, cfg.vmode);
                     send_one(pkt, &api_hist);
+                    if (!bins.empty()) {
+                        const auto bin = std::min<uint64_t>((steady_now_ns() - t0_ns) / 1000000000ULL, bins.size() - 1);
+                        ++bins[static_cast<size_t>(bin)];
+                    }
                     if (interval_ns > 0) {
-                        next_ns += interval_ns;
+                        next_ns = cfg.sustained_seconds > 0
+                            ? t0_ns + static_cast<uint64_t>(seq) * 1000000000ULL / cfg.rate
+                            : next_ns + interval_ns;
                         pace_until_ns(next_ns);
                     }
                 }
@@ -1772,7 +1795,9 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
                 }
                 const uint64_t t1_ns = steady_now_ns();
 
+                previous_end_ns = t1_ns;
                 PubRunRecord pr;
+                pr.second_bins = std::move(bins);
                 pr.run_id     = run_id;
                 pr.msg_size   = sz;
                 pr.count      = cnt;
@@ -1827,7 +1852,8 @@ int run_bench_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_bench_tmp_";
 #else
-        "/tmp/shm_bench_tmp_";
+        (std::getenv("TMPDIR") && *std::getenv("TMPDIR")
+            ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_bench_tmp_";
 #endif
     const std::string dom_s   = std::to_string(cfg.domain_id);
     const std::string sizes_s = join_u32_csv(cfg.sizes);
@@ -1892,11 +1918,18 @@ int run_bench_suite(const Config& cfg) {
         "--bp-pct", std::to_string(cfg.bp_pct),
         "--warmup-ms", "80", "--quiet", "--stats-file", pub_sf
     };
+    if (cfg.sustained_seconds > 0) {
+        pub_args.insert(pub_args.end(), {"--sustained-seconds", std::to_string(cfg.sustained_seconds)});
+    }
+    if (cfg.burst_repeats > 0) {
+        pub_args.insert(pub_args.end(), {"--burst-repeats", std::to_string(cfg.burst_repeats)});
+    }
     if (!cfg.bp_enabled)     pub_args.push_back("--no-backpressure");
     if (cfg.via_async_queue) pub_args.push_back("--via-async-queue");
     ChildProc pub = spawn_self(cfg.exe_path, pub_args, "pub", pub_sf);
 
-    wait_child(pub, 180000);
+    const bool pub_finished = wait_child(pub, 180000);
+    if (!pub_finished) kill_child_hard(pub);
 
     // 4) 모든 Sub 병렬 대기 (최대 8초) 후 잔여분 즉시 종료 (직렬 대기 프리징 완전 제거)
     wait_children_parallel(subs, 8000);
@@ -1916,11 +1949,29 @@ int run_bench_suite(const Config& cfg) {
     struct AggRun {
         uint32_t msg_size = 0, expected = 0;
         uint64_t sum_recv = 0, sum_loss = 0, sum_dup = 0, sum_corrupt = 0;
+        uint64_t reports = 0;
+        bool counts_match = true;
         uint64_t sum_ov_ev = 0, sum_ov_sk = 0;
         uint64_t min_first_ns = UINT64_MAX, max_last_ns = 0;
         LatencyHistogram pooled_hist;
     };
     std::map<uint32_t, AggRun> agg;
+    const bool extended = cfg.sustained_seconds > 0 || cfg.burst_repeats > 0;
+    const char* pattern = cfg.sustained_seconds > 0 ? "sustained" : "burst";
+    const size_t expected_runs = cfg.sizes.size() * cfg.counts.size();
+    if (extended) {
+        uint32_t id = 1;
+        for (auto size : cfg.sizes) for (auto count : cfg.counts) {
+            auto& a = agg[id++];
+            a.msg_size = size;
+            a.expected = count;
+        }
+    }
+    LatencyHistogram overall_hist;
+    uint64_t total_dup = 0;
+    bool all_runs_pass = true, all_rate_met = true;
+    uint64_t previous_end = 0;
+    double total_pub_ms = 0, max_all_sub_ms = 0;
 
     uint64_t total_cpu_us   = host_st.cpu_us + pub_st.cpu_us;
     uint64_t sum_sub_pss_kb = 0, sub_loaded = 0;
@@ -1939,8 +1990,14 @@ int run_bench_suite(const Config& cfg) {
         }
         for (const auto& r : st.runs) {
             auto& a = agg[r.run_id];
-            a.msg_size     = r.msg_size;
-            a.expected     = r.expected_count;
+            if (extended) {
+                a.counts_match = a.counts_match && a.msg_size == r.msg_size &&
+                    a.expected == r.expected_count && r.received_count == a.expected;
+            } else {
+                a.msg_size = r.msg_size;
+                a.expected = r.expected_count;
+            }
+            ++a.reports;
             a.sum_recv    += r.received_count;
             a.sum_dup     += r.dup_count;
             a.sum_corrupt += r.corrupt_count;
@@ -2001,6 +2058,50 @@ int run_bench_suite(const Config& cfg) {
         last_p99_us     = a.pooled_hist.percentile_us(0.99);
         last_p999_us    = a.pooled_hist.percentile_us(0.999);
 
+        if (extended) {
+            const bool pub_present = pit != pub_run_map.end() && pit->second.count == a.expected;
+            const bool run_pass = pub_present && a.reports == static_cast<uint64_t>(cfg.subs) &&
+                a.counts_match && a.sum_recv == exp_total && a.sum_dup == 0 &&
+                a.sum_corrupt == 0 && a.sum_ov_ev == 0 && a.sum_ov_sk == 0;
+            total_dup += a.sum_dup;
+            overall_hist.merge(a.pooled_hist);
+            total_pub_ms += pub_ms;
+            max_all_sub_ms = std::max(max_all_sub_ms, all_sub_ms);
+            const double gap_ms = pub_present && previous_end > 0 && pit->second.t0_ns >= previous_end
+                ? static_cast<double>(pit->second.t0_ns - previous_end) / 1e6 : 0.0;
+            const bool gap_met = cfg.burst_repeats == 0 || kv.first == 1 || gap_ms >= 1000.0;
+            all_runs_pass = all_runs_pass && run_pass && gap_met;
+            if (pub_present) previous_end = pit->second.t1_ns;
+            bool rate_met = true;
+            if (cfg.sustained_seconds > 0) {
+                rate_met = pub_present && pit->second.second_bins.size() == static_cast<size_t>(cfg.sustained_seconds + 1);
+                if (rate_met) {
+                    const auto& bins = pit->second.second_bins;
+                    rate_met = bins.back() == 0 && std::accumulate(bins.begin(), bins.end(), uint64_t{0}) == a.expected;
+                }
+                all_rate_met = all_rate_met && rate_met;
+            }
+            std::cout << "PERF_JSON {\"test\":\"bench_run\",\"pattern\":\"" << pattern
+                      << "\",\"run\":" << kv.first << ",\"subs\":" << cfg.subs
+                      << ",\"rate\":" << cfg.rate << ",\"count\":" << a.expected
+                      << ",\"expected\":" << exp_total << ",\"received\":" << a.sum_recv
+                      << ",\"loss\":" << loss << ",\"duplicates\":" << a.sum_dup
+                      << ",\"corrupt\":" << a.sum_corrupt << ",\"overrun_events\":" << a.sum_ov_ev
+                      << ",\"overrun_skipped\":" << a.sum_ov_sk
+                      << ",\"sub_reports\":" << a.reports << ",\"pub_ms\":" << pub_ms
+                      << ",\"all_sub_ms\":" << all_sub_ms << ",\"gap_ms\":" << gap_ms
+                      << ",\"avg_us\":" << last_avg_us << ",\"p99_us\":" << last_p99_us
+                      << ",\"p999_us\":" << last_p999_us << ",\"max_ring_occ_pct_to_date\":" << occ_pct
+                      << ",\"doorbell_pct\":" << (pub_present && exp_total ? 100.0 * static_cast<double>(pit->second.doorbells) / static_cast<double>(exp_total) : 0.0)
+                      << ",\"rate_met\":" << (cfg.sustained_seconds > 0 ? (rate_met ? "true" : "false") : "null")
+                      << ",\"publish_completed_per_second\":[";
+            if (pub_present) {
+                const auto& bins = pit->second.second_bins;
+                for (size_t i = 0; i < bins.size(); ++i) std::cout << (i ? "," : "") << bins[i];
+            }
+            std::cout << "],\"pass\":" << (run_pass && gap_met ? "true" : "false") << "}\n";
+        }
+
         std::ostringstream ratio, ov_s;
         ratio << a.sum_recv << "/" << exp_total;
         ov_s  << a.sum_ov_ev << "(" << a.sum_ov_sk << ")";
@@ -2029,7 +2130,16 @@ int run_bench_suite(const Config& cfg) {
     const uint64_t avg_sub_pss_kb = sub_loaded ? (sum_sub_pss_kb / sub_loaded) : 0;
 
     // 엄격한 PASS 판정: 유실 0건 + 손상 0건 + 자기 에코 0건 (+ allow_overrun 아니면 오버런 0건)
+    if (extended) {
+        last_avg_us = overall_hist.avg_us();
+        last_p99_us = overall_hist.percentile_us(0.99);
+        last_p999_us = overall_hist.percentile_us(0.999);
+        last_pub_ms = total_pub_ms;
+        last_all_sub_ms = max_all_sub_ms;
+    }
     const bool pass = !agg.empty() &&
+                      (!extended || (pub_finished && all_runs_pass && agg.size() == expected_runs &&
+                          pub_run_map.size() == expected_runs && sub_loaded == static_cast<uint64_t>(cfg.subs))) &&
                       (total_received_msgs == total_expected_msgs) &&
                       (total_loss == 0) &&
                       (total_corrupt == 0) &&
@@ -2072,7 +2182,16 @@ int run_bench_suite(const Config& cfg) {
               << ",\"max_ring_occ_pct\":" << std::setprecision(2) << max_occ_pct
               << ",\"total_cpu_pct\":" << std::setprecision(2) << total_cpu_pct
               << ",\"avg_sub_pss_kb\":" << avg_sub_pss_kb
-              << ",\"pass\":" << (pass ? "true" : "false") << "}\n\n";
+              ;
+    if (extended) {
+        std::cout << ",\"pattern\":\"" << pattern << "\",\"runs\":" << expected_runs
+                  << ",\"count_per_run\":" << cfg.counts.front()
+                  << ",\"sustained_seconds\":" << cfg.sustained_seconds
+                  << ",\"duplicates\":" << total_dup
+                  << ",\"rate_met\":" << (cfg.sustained_seconds > 0 ? (all_rate_met ? "true" : "false") : "null")
+                  << ",\"wall_ms\":" << wall_sec * 1000.0;
+    }
+    std::cout << ",\"pass\":" << (pass ? "true" : "false") << "}\n\n";
 
     ShmMapping::unlink_posix_if_needed(cfg.domain_id);
     PeerRegistry::unlink_posix(cfg.domain_id);
@@ -2564,7 +2683,26 @@ int main(int argc, char* argv[]) {
     if (cfg.role == "sub")    return run_sub(cfg);
     if (cfg.role == "pub")    return run_pub(cfg, /*continuous_mode=*/false);
     if (cfg.role == "pubsub") return run_pub(cfg, /*continuous_mode=*/true);
-    if (cfg.role == "bench")  return run_bench_suite(cfg);
+    if (cfg.role == "bench") {
+        if (cfg.sustained_seconds != 0 || cfg.burst_repeats != 0) {
+            if (cfg.sizes.size() != 1 || cfg.via_async_queue || cfg.subs < 1 || cfg.subs > 100 ||
+                cfg.sustained_seconds < 0 || cfg.sustained_seconds > 10 ||
+                cfg.burst_repeats < 0 || cfg.burst_repeats > 10 ||
+                (cfg.sustained_seconds > 0 && (cfg.rate == 0 || cfg.rate > 60000 || cfg.burst_repeats != 0)) ||
+                (cfg.burst_repeats > 0 && (cfg.rate != 0 || cfg.counts.size() != 1 ||
+                    cfg.counts.front() == 0 || cfg.counts.front() > 60000))) {
+                std::cerr << "Invalid extended benchmark arguments\n";
+                return 1;
+            }
+            if (cfg.sustained_seconds > 0) {
+                cfg.counts = {cfg.rate * static_cast<uint32_t>(cfg.sustained_seconds)};
+            } else {
+                const uint32_t count = cfg.counts.front();
+                cfg.counts.assign(static_cast<size_t>(cfg.burst_repeats), count);
+            }
+        }
+        return run_bench_suite(cfg);
+    }
     if (cfg.role == "mixed")  return run_mixed_suite(cfg);
     if (cfg.role == "chaos")  return run_chaos_suite(cfg);
     if (cfg.role == "idle")   return run_idle_suite(cfg);
