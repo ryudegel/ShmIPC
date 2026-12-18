@@ -53,7 +53,9 @@ public:
 
     // 토픽 한정 Bounded Backpressure 설정
     void setBackpressureConfig(const BackpressureConfig& cfg) noexcept {
+        // Configuration changes require quiescent publishers.
         bp_cfg_ = cfg;
+        last_bp_safe_head_ = 0;
     }
 
     // 유휴 pollUdp 타임아웃 설정 (기본 500ms -> 유휴 CPU ~0%)
@@ -345,11 +347,11 @@ private:
                                      ? ((static_cast<uint64_t>(RING_SLOT_COUNT) * bp_cfg_.soft_watermark_pct) / 100ULL)
                                      : high_wm;
 
-        // Fast-path: atomic relaxed 조회로 외부 락 미사용 호출 시에도 데이터 레이스 차단
-        const uint64_t cached_topic = last_bp_topic_.load(std::memory_order_relaxed);
-        const uint64_t cached_safe  = last_bp_safe_head_.load(std::memory_order_relaxed);
-        if (topicId == cached_topic && head < cached_safe) {
-            if ((head & 255ULL) != 0) return;
+        // A busy cache is a miss. Never wait for another publisher or mix topics.
+        if ((head & 255ULL) != 0 && !bp_cache_busy_.test_and_set(std::memory_order_acquire)) {
+            const bool hit = topicId == last_bp_topic_ && head < last_bp_safe_head_;
+            bp_cache_busy_.clear(std::memory_order_release);
+            if (hit) return;
         }
 
         const uint64_t hard_stale_ns = static_cast<uint64_t>(bp_cfg_.stale_grace_ms) * 1000000ULL;
@@ -392,8 +394,11 @@ private:
             const uint64_t soft_limit = (use_soft_grace ? min_seq_soft : min_seq_hard) + soft_wm;
             const uint64_t hard_limit = min_seq_hard + high_wm;
             const uint64_t safe_limit = (soft_limit < hard_limit) ? soft_limit : hard_limit;
-            last_bp_topic_.store(topicId, std::memory_order_relaxed);
-            last_bp_safe_head_.store(safe_limit, std::memory_order_relaxed);
+            if (!bp_cache_busy_.test_and_set(std::memory_order_acquire)) {
+                last_bp_topic_ = topicId;
+                last_bp_safe_head_ = safe_limit;
+                bp_cache_busy_.clear(std::memory_order_release);
+            }
 
             // Hard 구간(>=80%): 기존 300ms Stale 격리 + 80% Bounded Backpressure 유지 (무손실 안전망)
             if (occ_hard >= high_wm && now_ns < deadline) {
@@ -536,8 +541,9 @@ private:
     uint32_t           idle_poll_timeout_ms_ = 500;
     uint64_t           last_udp_poll_ns_     = 0;
     BackpressureConfig bp_cfg_{};
-    std::atomic<uint64_t> last_bp_topic_{0};
-    std::atomic<uint64_t> last_bp_safe_head_{0};
+    std::atomic_flag bp_cache_busy_ = ATOMIC_FLAG_INIT;
+    uint64_t last_bp_topic_ = 0;
+    uint64_t last_bp_safe_head_ = 0;
 
     std::array<uint8_t, MAX_INLINE_PAYLOAD> packet_{};
 

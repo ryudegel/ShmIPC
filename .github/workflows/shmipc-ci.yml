@@ -418,6 +418,15 @@ jobs:
             fi
           }
 
+          # Dedicated repeated 25k burst regression (preserve all per-cycle records).
+          for S in 1 20 40 80 100; do
+            run_case "25k Burst regression (${S} Subs, 10 cycles, 1000ms rest)" \
+              ./build/shm_ring_test --role burst-cycle --domain 85 \
+                --subs "$S" --size 1400 --coalesce-us "${COAL_US}" \
+                --bp-soft-pct "${SOFT_BP}" --warmup-cycles 1 \
+                --counts 25000 --cycles 10 --rest-ms 1000 --strict-max-burst 25000
+          done
+
           # [1] 13-Stage Sustained Rate (exact target_count, quantum sleep pacing)
           run_case "13-Stage Sustained (${REP_SUBS} Subs, ${STAGE_SEC}s/stage x ${ROUNDS} rounds)" \
             ./build/shm_ring_test --role sustained --domain 80 \
