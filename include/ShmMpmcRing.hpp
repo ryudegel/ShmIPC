@@ -59,6 +59,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace shm_ipc {
@@ -211,6 +212,18 @@ public:
         return RobustLockResult::FAILED;
     }
 
+    RobustLockResult lock_us(uint32_t timeout_us) noexcept {
+        if (!hmutex_) return RobustLockResult::FAILED;
+        const DWORD ms = (timeout_us == 0)
+            ? 0u
+            : static_cast<DWORD>((static_cast<uint64_t>(timeout_us) + 999ULL) / 1000ULL);
+        const DWORD rc = ::WaitForSingleObject(hmutex_, ms);
+        if (rc == WAIT_OBJECT_0)  return RobustLockResult::ACQUIRED;
+        if (rc == WAIT_ABANDONED) return RobustLockResult::RECOVERED;
+        if (rc == WAIT_TIMEOUT)   return RobustLockResult::TIMEOUT;
+        return RobustLockResult::FAILED;
+    }
+
     void unlock() noexcept {
         if (hmutex_) ::ReleaseMutex(hmutex_);
     }
@@ -262,6 +275,59 @@ public:
         ts.tv_sec  += static_cast<time_t>(timeout_ms / 1000);
         ts.tv_nsec += static_cast<long>((timeout_ms % 1000) * 1000000L);
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+        rc = ::pthread_mutex_timedlock(mtx_, &ts);
+#endif
+        if (rc == 0) return RobustLockResult::ACQUIRED;
+        if (rc == EOWNERDEAD) {
+            if (::pthread_mutex_consistent(mtx_) == 0) return RobustLockResult::RECOVERED;
+            ::pthread_mutex_unlock(mtx_);
+            return RobustLockResult::FAILED;
+        }
+        if (rc == ETIMEDOUT) return RobustLockResult::TIMEOUT;
+        return RobustLockResult::FAILED;
+    }
+
+    RobustLockResult lock_us(uint32_t timeout_us) noexcept {
+        if (!mtx_) return RobustLockResult::FAILED;
+
+        // Fast-path: 무경합 시 clock_gettime / futex 0회
+        int rc = ::pthread_mutex_trylock(mtx_);
+        if (rc == 0) return RobustLockResult::ACQUIRED;
+        if (rc == EOWNERDEAD) {
+            if (::pthread_mutex_consistent(mtx_) == 0) return RobustLockResult::RECOVERED;
+            ::pthread_mutex_unlock(mtx_);
+            return RobustLockResult::FAILED;
+        }
+        if (rc != EBUSY) return RobustLockResult::FAILED;
+        if (timeout_us == 0) return RobustLockResult::TIMEOUT;
+
+        // 타 코어 ~0.5us 임계 구역 중첩은 커널 진입 없이 짧은 마이크로 재시도로 해소
+        for (int spin = 0; spin < 16; ++spin) {
+            cpu_relax();
+            rc = ::pthread_mutex_trylock(mtx_);
+            if (rc == 0) return RobustLockResult::ACQUIRED;
+            if (rc == EOWNERDEAD) {
+                if (::pthread_mutex_consistent(mtx_) == 0) return RobustLockResult::RECOVERED;
+                ::pthread_mutex_unlock(mtx_);
+                return RobustLockResult::FAILED;
+            }
+            if (rc != EBUSY) return RobustLockResult::FAILED;
+        }
+
+        // 락 보유자가 OS 선점된 경우 커널 futex로 CPU를 즉시 양보 (최대 timeout_us 상한)
+        struct timespec ts{};
+        const uint64_t add_ns = static_cast<uint64_t>(timeout_us) * 1000ULL;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t total_ns = static_cast<uint64_t>(ts.tv_nsec) + add_ns;
+        ts.tv_sec  += static_cast<time_t>(total_ns / 1000000000ULL);
+        ts.tv_nsec  = static_cast<long>(total_ns % 1000000000ULL);
+        rc = ::pthread_mutex_clocklock(mtx_, CLOCK_MONOTONIC, &ts);
+#else
+        ::clock_gettime(CLOCK_REALTIME, &ts);
+        const uint64_t total_ns = static_cast<uint64_t>(ts.tv_nsec) + add_ns;
+        ts.tv_sec  += static_cast<time_t>(total_ns / 1000000000ULL);
+        ts.tv_nsec  = static_cast<long>(total_ns % 1000000000ULL);
         rc = ::pthread_mutex_timedlock(mtx_, &ts);
 #endif
         if (rc == 0) return RobustLockResult::ACQUIRED;
@@ -643,11 +709,43 @@ public:
 
     // 128비트 수면 요약 비트맵 O(1) 조회 (전원 깨어있으면 100피어 루프 통째로 생략)
     bool has_any_sleeper() const noexcept {
+        uint64_t mask[2] = {0, 0};
+        return load_sleeping_mask(mask);
+    }
+
+    // 수면 요약 비트맵 1회 seq_cst 스냅샷 (피어 루프 내 중복 seq_cst 로드 제거)
+    bool load_sleeping_mask(uint64_t out_mask[2]) const noexcept {
         auto* r = shm_.region();
-        if (!r) return false;
-        const uint64_t m0 = r->sleeping_mask[0].load(std::memory_order_seq_cst);
-        const uint64_t m1 = r->sleeping_mask[1].load(std::memory_order_seq_cst);
-        return (m0 | m1) != 0;
+        if (!r) {
+            out_mask[0] = 0;
+            out_mask[1] = 0;
+            return false;
+        }
+        out_mask[0] = r->sleeping_mask[0].load(std::memory_order_seq_cst);
+        out_mask[1] = r->sleeping_mask[1].load(std::memory_order_seq_cst);
+        return (out_mask[0] | out_mask[1]) != 0;
+    }
+
+    // 슬롯 메타데이터 유효성만 확인 (seq_cst 없음)
+    bool validate_sub_slot(const SubSlotRef& ref, uint16_t expected_port) const noexcept {
+        auto* r = shm_.region();
+        if (!r || ref.idx < 0 || ref.idx >= static_cast<int32_t>(MAX_SUBSCRIBERS)) return false;
+        const SubscriberSlot& sub = r->subs[ref.idx];
+        return sub.active.load(std::memory_order_acquire) == 1 &&
+               sub.generation.load(std::memory_order_relaxed) == ref.gen &&
+               sub.udp_port.load(std::memory_order_relaxed) == expected_port;
+    }
+
+    // 도메인 내 타 활성 링 구독자 수 조회 (다중 토픽 Coalescing 판단용, 호출 측에서 주기 캐시)
+    uint32_t count_other_active_subscribers() const noexcept {
+        auto* r = shm_.region();
+        if (!r) return 0;
+        uint32_t cnt = 0;
+        for (uint32_t i = 0; i < MAX_SUBSCRIBERS; ++i) {
+            if (static_cast<int32_t>(i) == my_slot_idx_) continue;
+            if (r->subs[i].active.load(std::memory_order_relaxed) == 1) ++cnt;
+        }
+        return cnt;
     }
 
     // 특정 구독자 슬롯의 수면 여부만 비파괴 조회 (Coalescing 지연 등록용)
@@ -708,7 +806,7 @@ public:
         return true;
     }
 
-    // Multi-Producer O(1) 단일 기록 (무분기 64-bit 벌크 복사 + Robust Mutex)
+    // Multi-Producer O(1) 단일 기록 (무분기 64-bit 벌크 복사 + Robust Mutex + 락 내부 BP 상한 재검증)
     bool publish(uint64_t topic_hash,
                  uint32_t sender_pid,
                  uint32_t sender_port,
@@ -716,9 +814,12 @@ public:
                  size_t len,
                  uint32_t flags = 0,
                  uint32_t lock_timeout_ms = 2000,
-                 RobustLockResult* lock_result = nullptr) noexcept {
+                 RobustLockResult* lock_result = nullptr,
+                 uint64_t max_write_seq = 0,
+                 bool* out_bp_rejected = nullptr) noexcept {
         auto* r = shm_.region();
         if (lock_result) *lock_result = RobustLockResult::FAILED;
+        if (out_bp_rejected) *out_bp_rejected = false;
         if (!is_attached() || !data || len == 0 || len > MAX_INLINE_PAYLOAD) return false;
 
         const auto lr = writer_mtx_.lock(lock_timeout_ms);
@@ -726,9 +827,47 @@ public:
         if (lr != RobustLockResult::ACQUIRED && lr != RobustLockResult::RECOVERED) return false;
 
         const uint64_t next_seq = r->write_seq.load(std::memory_order_relaxed) + 1;
+        if (max_write_seq != 0 && next_seq > max_write_seq) {
+            writer_mtx_.unlock();
+            if (out_bp_rejected) *out_bp_rejected = true;
+            return false;
+        }
         write_slot_unlocked(r, next_seq, topic_hash, sender_pid, sender_port, data, len, flags);
 
         // Dekker 핸드셰이크용 전역 write_seq 최종 커밋
+        r->write_seq.store(next_seq, std::memory_order_seq_cst);
+        writer_mtx_.unlock();
+        return true;
+    }
+
+    // 마이크로초 상한 Writer 락 기반 발행 (SyncTopicRoute / 다중 발행자 경합 해소 + 락 내부 BP 상한 재검증)
+    bool publish_us(uint64_t topic_hash,
+                    uint32_t sender_pid,
+                    uint32_t sender_port,
+                    const void* data,
+                    size_t len,
+                    uint32_t flags = 0,
+                    uint32_t lock_timeout_us = 250,
+                    RobustLockResult* lock_result = nullptr,
+                    uint64_t max_write_seq = 0,
+                    bool* out_bp_rejected = nullptr) noexcept {
+        auto* r = shm_.region();
+        if (lock_result) *lock_result = RobustLockResult::FAILED;
+        if (out_bp_rejected) *out_bp_rejected = false;
+        if (!is_attached() || !data || len == 0 || len > MAX_INLINE_PAYLOAD) return false;
+
+        const auto lr = writer_mtx_.lock_us(lock_timeout_us);
+        if (lock_result) *lock_result = lr;
+        if (lr != RobustLockResult::ACQUIRED && lr != RobustLockResult::RECOVERED) return false;
+
+        const uint64_t next_seq = r->write_seq.load(std::memory_order_relaxed) + 1;
+        if (max_write_seq != 0 && next_seq > max_write_seq) {
+            writer_mtx_.unlock();
+            if (out_bp_rejected) *out_bp_rejected = true;
+            return false;
+        }
+        write_slot_unlocked(r, next_seq, topic_hash, sender_pid, sender_port, data, len, flags);
+
         r->write_seq.store(next_seq, std::memory_order_seq_cst);
         writer_mtx_.unlock();
         return true;
@@ -786,12 +925,16 @@ public:
     }
 
     // 토픽 구독자 목록의 특정 피어만 타겟팅하여 sleeping_mask 비트 원자 회수 후 1B Doorbell 발송
+    // - notify가 bool을 반환하고 false(송신 실패)인 경우, 구독자가 여전히 동일 세대로 수면 중이면
+    //   sleeping_mask 비트를 안전하게 복원하여 다음 발행 또는 Coalescing 워커가 즉시 복구할 수 있게 함
     template <class Notify>
     bool ring_doorbell_if_sleeping(const SubSlotRef& ref,
                                    uint16_t expected_port,
                                    Notify&& notify,
-                                   bool* out_sent = nullptr) noexcept {
+                                   bool* out_sent = nullptr,
+                                   bool* out_notify_failed = nullptr) noexcept {
         if (out_sent) *out_sent = false;
+        if (out_notify_failed) *out_notify_failed = false;
         auto* r = shm_.region();
         if (!r || ref.idx < 0 || ref.idx >= static_cast<int32_t>(MAX_SUBSCRIBERS)) return false;
 
@@ -807,9 +950,30 @@ public:
         if ((r->sleeping_mask[w].load(std::memory_order_seq_cst) & b) != 0) {
             const uint64_t prev = r->sleeping_mask[w].fetch_and(~b, std::memory_order_acq_rel);
             if ((prev & b) != 0) {
-                sub.is_sleeping.store(0, std::memory_order_relaxed);
-                notify(expected_port);
-                if (out_sent) *out_sent = true;
+                bool ok = true;
+                if constexpr (std::is_convertible_v<decltype(notify(expected_port)), bool>) {
+                    ok = static_cast<bool>(notify(expected_port));
+                } else {
+                    notify(expected_port);
+                }
+                if (ok) {
+                    if (out_sent) *out_sent = true;
+                } else {
+                    if (out_notify_failed) *out_notify_failed = true;
+                    // 송신 실패 복구: 구독자가 여전히 동일 세대로 수면 중이면 sleeping_mask 비트 복원
+                    if (sub.active.load(std::memory_order_acquire) == 1 &&
+                        sub.generation.load(std::memory_order_relaxed) == ref.gen &&
+                        sub.udp_port.load(std::memory_order_relaxed) == expected_port &&
+                        sub.is_sleeping.load(std::memory_order_acquire) == 1) {
+                        r->sleeping_mask[w].fetch_or(b, std::memory_order_seq_cst);
+                        // 복원 직후 동시 기상/이탈이 겹쳤다면 유령 수면 비트를 다시 정리
+                        if (sub.is_sleeping.load(std::memory_order_seq_cst) == 0 ||
+                            sub.active.load(std::memory_order_acquire) != 1 ||
+                            sub.generation.load(std::memory_order_relaxed) != ref.gen) {
+                            r->sleeping_mask[w].fetch_and(~b, std::memory_order_release);
+                        }
+                    }
+                }
             }
         }
         return true;
@@ -925,8 +1089,9 @@ public:
         const uint32_t w = static_cast<uint32_t>(my_slot_idx_) >> 6;
         const uint64_t b = 1ULL << (static_cast<uint32_t>(my_slot_idx_) & 63u);
 
+        // 구독자가 단독 소유하는 is_sleeping을 먼저 세운 뒤 sleeping_mask를 seq_cst로 공개
+        r->subs[my_slot_idx_].is_sleeping.store(1, std::memory_order_release);
         r->sleeping_mask[w].fetch_or(b, std::memory_order_seq_cst);
-        r->subs[my_slot_idx_].is_sleeping.store(1, std::memory_order_relaxed);
 
         cached_head_ = r->write_seq.load(std::memory_order_seq_cst);
         if (cached_head_ >= local_next_seq_) {
@@ -941,8 +1106,8 @@ public:
         if (!r || my_slot_idx_ < 0) return;
         const uint32_t w = static_cast<uint32_t>(my_slot_idx_) >> 6;
         const uint64_t b = 1ULL << (static_cast<uint32_t>(my_slot_idx_) & 63u);
-        r->sleeping_mask[w].fetch_and(~b, std::memory_order_release);
-        r->subs[my_slot_idx_].is_sleeping.store(0, std::memory_order_relaxed);
+        r->subs[my_slot_idx_].is_sleeping.store(0, std::memory_order_seq_cst);
+        r->sleeping_mask[w].fetch_and(~b, std::memory_order_seq_cst);
         r->subs[my_slot_idx_].last_progress_ns.store(steady_now_ns(), std::memory_order_relaxed);
     }
 

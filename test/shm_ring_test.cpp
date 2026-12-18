@@ -224,6 +224,17 @@ public:
         }
     }
 
+    template <typename Fn>
+    void for_each_nonzero(Fn&& fn) const {
+        for (size_t i = 0; i < kNumBuckets; ++i) {
+            if (buckets_[i] > 0) fn(static_cast<uint16_t>(i), buckets_[i]);
+        }
+    }
+
+    static double bucket_upper_us(size_t idx) noexcept {
+        return bucket_to_upper_us(idx);
+    }
+
 private:
     static size_t ns_to_bucket(uint64_t ns) noexcept {
         const uint64_t us = ns / 1000ULL;
@@ -243,6 +254,97 @@ private:
     }
 
     std::array<uint64_t, kNumBuckets> buckets_{};
+    uint64_t count_  = 0;
+    uint64_t sum_ns_ = 0;
+    uint64_t min_ns_ = UINT64_MAX;
+    uint64_t max_ns_ = 0;
+};
+
+// 완료된 Run 요약 보관용 희소 히스토그램 (런당 61.6KB 밀집 배열 -> ~1-3KB로 95%+ 절감)
+class SparseHistogram {
+public:
+    void clear() noexcept {
+        bins_.clear();
+        count_  = 0;
+        sum_ns_ = 0;
+        min_ns_ = UINT64_MAX;
+        max_ns_ = 0;
+    }
+
+    static SparseHistogram from_dense(const LatencyHistogram& h) {
+        SparseHistogram s;
+        s.count_  = h.count();
+        s.sum_ns_ = h.sum_ns();
+        s.min_ns_ = h.count() ? h.min_ns() : UINT64_MAX;
+        s.max_ns_ = h.max_ns();
+        h.for_each_nonzero([&](uint16_t idx, uint64_t cnt) {
+            s.bins_.emplace_back(idx, cnt);
+        });
+        return s;
+    }
+
+    void merge_into(LatencyHistogram& dst) const noexcept {
+        if (count_ == 0) return;
+        LatencyHistogram tmp;
+        tmp.set_agg_scalars(count_, sum_ns_, min_ns_, max_ns_);
+        for (const auto& kv : bins_) {
+            tmp.add_bucket_count(kv.first, kv.second);
+        }
+        dst.merge(tmp);
+    }
+
+    uint64_t count() const noexcept { return count_; }
+    double avg_us() const noexcept {
+        return count_ ? (static_cast<double>(sum_ns_) / (1000.0 * static_cast<double>(count_))) : 0.0;
+    }
+    double max_us() const noexcept {
+        return count_ ? (static_cast<double>(max_ns_) / 1000.0) : 0.0;
+    }
+    double percentile_us(double p) const noexcept {
+        if (count_ == 0) return 0.0;
+        const uint64_t target = std::max<uint64_t>(
+            1, static_cast<uint64_t>(std::ceil(p * static_cast<double>(count_))));
+        uint64_t acc = 0;
+        for (const auto& kv : bins_) {
+            acc += kv.second;
+            if (acc >= target) {
+                const double us = LatencyHistogram::bucket_upper_us(kv.first);
+                const double mx = max_us();
+                return (us > mx) ? mx : us;
+            }
+        }
+        return max_us();
+    }
+
+    void write_compact(std::ostream& os) const {
+        os << count_ << " " << sum_ns_ << " " << (count_ ? min_ns_ : 0ULL) << " " << max_ns_;
+        for (const auto& kv : bins_) {
+            os << " " << kv.first << ":" << kv.second;
+        }
+    }
+
+    void read_compact(std::istream& is) {
+        clear();
+        uint64_t cnt = 0, sum = 0, mn = 0, mx = 0;
+        if (!(is >> cnt >> sum >> mn >> mx)) return;
+        count_  = cnt;
+        sum_ns_ = sum;
+        min_ns_ = cnt ? mn : UINT64_MAX;
+        max_ns_ = mx;
+        std::string tok;
+        while (is >> tok) {
+            const size_t pos = tok.find(':');
+            if (pos == std::string::npos) continue;
+            const uint16_t idx = static_cast<uint16_t>(std::stoul(tok.substr(0, pos)));
+            const uint64_t v   = std::stoull(tok.substr(pos + 1));
+            if (idx < LatencyHistogram::kNumBuckets && v > 0) {
+                bins_.emplace_back(idx, v);
+            }
+        }
+    }
+
+private:
+    std::vector<std::pair<uint16_t, uint64_t>> bins_;
     uint64_t count_  = 0;
     uint64_t sum_ns_ = 0;
     uint64_t min_ns_ = UINT64_MAX;
@@ -607,7 +709,7 @@ struct LatencySummary {
     double   p99_1s_min_us    = 0.0;   // 1초 창 P99 최솟값
     double   p99_1s_max_us    = 0.0;   // 1초 창 P99 최댓값
     double   throughput_mps   = 0.0;
-    LatencyHistogram hist;
+    SparseHistogram hist;
 };
 
 struct RunTracker {
@@ -683,7 +785,7 @@ struct RunTracker {
             const double sec = static_cast<double>(last_recv_ns - first_recv_ns) / 1e9;
             s.throughput_mps = static_cast<double>(received) / sec;
         }
-        s.hist = hist;
+        s.hist = SparseHistogram::from_dense(hist);
         finalized = true;
         return s;
     }
@@ -693,19 +795,22 @@ struct RunTracker {
 // 단일 IPC 테스트 노드 (Host / Pub / Sub / PubSub 공용, SHM / UDP 2채널 지원)
 // ============================================================================
 struct NodeOptions {
-    bool sync_route = false;
-    int        domain_id          = 77;
-    std::string topic_name        = "SensorPoseTopic";
-    bool       is_host            = false;
-    bool       use_shm_ring       = true;
-    bool       verbose            = false;
-    bool       mark_ready_as_sub  = false;
-    bool       signal_run_done    = false;
-    uint32_t   coalesce_us        = 2000;
-    size_t     coalesce_min_peers = 16;
-    uint32_t   idle_poll_ms       = 500;
-    uint32_t   stall_ms           = 0;
-    uint32_t   stall_after        = 500;
+    bool       sync_route            = false;
+    uint32_t   writer_lock_wait_us   = IpcRingBridge::kDefaultSyncWriterWaitUs;
+    uint32_t   send_retry_limit      = 0;
+    uint32_t   send_retry_budget_us  = 50000;
+    int        domain_id             = 77;
+    std::string topic_name           = "SensorPoseTopic";
+    bool       is_host               = false;
+    bool       use_shm_ring          = true;
+    bool       verbose               = false;
+    bool       mark_ready_as_sub     = false;
+    bool       signal_run_done       = false;
+    uint32_t   coalesce_us           = 1000;
+    size_t     coalesce_min_peers    = 16;
+    uint32_t   idle_poll_ms          = 500;
+    uint32_t   stall_ms              = 0;
+    uint32_t   stall_after           = 500;
     BackpressureConfig bp_cfg{};
 };
 
@@ -715,7 +820,8 @@ public:
         : opt_(std::move(opt)),
           topic_hash_(hash_topic(opt_.topic_name)),
           my_pid_(current_pid()),
-          route_(topic_hash_, opt_.use_shm_ring ? TopicTransport::Ring : TopicTransport::Udp) {}
+          route_(topic_hash_, opt_.use_shm_ring ? TopicTransport::Ring : TopicTransport::Udp,
+                 SyncSendPolicy{opt_.writer_lock_wait_us}) {}
 
     ~TestIpcNode() { stop(); }
 
@@ -823,7 +929,16 @@ public:
         close_sock();
     }
 
-    uint64_t send_failures() const noexcept { return send_failures_; }
+    uint64_t send_failures()            const noexcept { return send_failures_; }
+    uint64_t send_retries()             const noexcept { return send_retries_; }
+    uint64_t retry_success()            const noexcept { return retry_success_; }
+    uint64_t retry_fail()               const noexcept { return retry_fail_; }
+    uint64_t late_after_finalize()      const noexcept { return late_after_finalize_.load(std::memory_order_relaxed); }
+    uint64_t late_dup_after_finalize()  const noexcept { return late_dup_after_finalize_.load(std::memory_order_relaxed); }
+    uint64_t recovered_notifications()  const noexcept { return patch_.recoveredNotifications(); }
+    double   doorbell_delay_avg_us()    const noexcept { return patch_.doorbellDelayAvgUs(); }
+    double   doorbell_delay_p99_us()    const noexcept { return patch_.doorbellDelayP99Us(); }
+    double   doorbell_delay_max_us()    const noexcept { return patch_.doorbellDelayMaxUs(); }
     const LatencyHistogram& send_latency() const noexcept { return send_latency_; }
 
     bool publish_packet(const void* data, size_t len, bool is_control) {
@@ -832,12 +947,28 @@ public:
             auto udp = [this](uint16_t port, const void* buf, size_t size) noexcept {
                 return send_udp_loopback_raw(sock_, port, buf, size);
             };
-            const auto result = route_.trySendStoredPacket(patch_, data, len, is_control, udp);
+            auto result = route_.trySendStoredPacket(patch_, data, len, is_control, udp);
+            bool did_retry = false;
+            for (uint32_t attempt = 0;
+                 !result.complete() && result.retryable() && attempt < opt_.send_retry_limit &&
+                 (steady_now_ns() - start_ns) < static_cast<uint64_t>(opt_.send_retry_budget_us) * 1000ULL;
+                 ++attempt) {
+                did_retry = true;
+                ++send_retries_;
+                if (result.status == SendStatus::Backpressure) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                } else {
+                    std::this_thread::yield();
+                }
+                result = route_.trySendStoredPacket(patch_, data, len, is_control, udp);
+            }
             if (!is_control) send_latency_.record_ns(steady_now_ns() - start_ns);
-            if (result.status != SendStatus::Complete) {
+            if (!result.complete()) {
                 ++send_failures_;
+                if (did_retry) ++retry_fail_;
                 return false;
             }
+            if (did_retry) ++retry_success_;
             if (!is_control && !opt_.use_shm_ring)
                 udp_data_published_.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -953,6 +1084,7 @@ private:
         if (hdr.topic_hash != topic_hash_) return;
 
         if (type == TestMsgType::RUN_START) {
+            if (finalized_run_ids_.count(hdr.run_id)) return;
             auto& rt = active_runs_[hdr.run_id];
             if (!rt.finalized && rt.received == 0 && rt.start_cpu_us == 0) {
                 const auto cur_res = get_self_resource_usage();
@@ -970,6 +1102,7 @@ private:
             return;
         }
         if (type == TestMsgType::RUN_END) {
+            if (finalized_run_ids_.count(hdr.run_id)) return;
             auto& rt = active_runs_[hdr.run_id];
             if (opt_.use_shm_ring && !from_ring && patch_.overrunCount() == rt.overrun_ev_base) {
                 const uint64_t now_ns = steady_now_ns();
@@ -991,23 +1124,33 @@ private:
                     patch_.overrunSkippedMsgs(),
                     total_self_echo_.load(std::memory_order_relaxed),
                     cur_res);
-                finalized_summaries_.push_back(sum);
+                finalized_summaries_.push_back(std::move(sum));
+                finalized_run_ids_.insert(hdr.run_id);
+                auto& fseq = finalized_max_seq_[hdr.run_id];
+                if (rt.last_pub_pid != 0) fseq[rt.last_pub_pid] = rt.last_pub_seq;
+                for (const auto& kv : rt.extra_pub_seqs) fseq[kv.first] = kv.second;
+                if (cached_run_id_ == hdr.run_id) {
+                    cached_run_id_  = 0;
+                    cached_run_ptr_ = nullptr;
+                }
+                active_runs_.erase(hdr.run_id);
                 finalized_run_cnt_.fetch_add(1, std::memory_order_release);
                 if (opt_.signal_run_done) {
                     peer_reg_.mark_run_done();
                 }
 
                 if (opt_.verbose) {
+                    const auto& lsum = finalized_summaries_.back();
                     std::cout << "[SUB pid=" << my_pid_ << " port=" << my_port_
-                              << "] run=" << sum.run_id
-                              << " size=" << sum.msg_size << "B"
-                              << " recv=" << sum.received_count << "/" << sum.expected_count
-                              << " loss=" << sum.loss_count
-                              << " corrupt=" << sum.corrupt_count
-                              << " ov=" << sum.overrun_events << "(" << sum.overrun_skipped << ")"
-                              << " lat(us) avg=" << std::fixed << std::setprecision(1) << sum.hist.avg_us()
-                              << " p99=" << sum.hist.percentile_us(0.99)
-                              << " max=" << sum.hist.max_us() << "\n"
+                              << "] run=" << lsum.run_id
+                              << " size=" << lsum.msg_size << "B"
+                              << " recv=" << lsum.received_count << "/" << lsum.expected_count
+                              << " loss=" << lsum.loss_count
+                              << " corrupt=" << lsum.corrupt_count
+                              << " ov=" << lsum.overrun_events << "(" << lsum.overrun_skipped << ")"
+                              << " lat(us) avg=" << std::fixed << std::setprecision(1) << lsum.hist.avg_us()
+                              << " p99=" << lsum.hist.percentile_us(0.99)
+                              << " max=" << lsum.hist.max_us() << "\n"
                               << std::flush;
                 }
             }
@@ -1020,6 +1163,27 @@ private:
                 return;
             }
             if (hdr.run_id == 0) {
+                return;
+            }
+            if (finalized_run_ids_.count(hdr.run_id)) {
+                const size_t body_len = len - sizeof(TestPacketHeader);
+                const auto vmode = static_cast<VerifyMode>(hdr.verify_mode);
+                const uint64_t expect_csum = calc_payload_checksum(
+                    data + sizeof(TestPacketHeader), body_len,
+                    hdr.seq ^ (static_cast<uint64_t>(hdr.sender_pid) << 32) ^ hdr.run_id, vmode);
+                if ((len != hdr.msg_size) || (expect_csum != hdr.checksum)) {
+                    total_corrupt_.fetch_add(1, std::memory_order_relaxed);
+                }
+                bool is_dup = false;
+                auto rit = finalized_max_seq_.find(hdr.run_id);
+                if (rit != finalized_max_seq_.end()) {
+                    auto pit = rit->second.find(hdr.sender_pid);
+                    if (pit != rit->second.end() && hdr.seq <= pit->second) {
+                        is_dup = true;
+                    }
+                }
+                if (is_dup) late_dup_after_finalize_.fetch_add(1, std::memory_order_relaxed);
+                else        late_after_finalize_.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
 
@@ -1175,6 +1339,9 @@ private:
     IpcRingBridge   patch_;
     SyncTopicRoute  route_;
     uint64_t send_failures_ = 0;
+    uint64_t send_retries_  = 0;
+    uint64_t retry_success_ = 0;
+    uint64_t retry_fail_    = 0;
     LatencyHistogram send_latency_;
     PeerRegistry    peer_reg_;
 
@@ -1189,9 +1356,13 @@ private:
     std::atomic<uint64_t> total_received_{0};
     std::atomic<uint64_t> total_corrupt_{0};
     std::atomic<uint64_t> total_self_echo_{0};
+    std::atomic<uint64_t> late_after_finalize_{0};
+    std::atomic<uint64_t> late_dup_after_finalize_{0};
     std::atomic<uint32_t> finalized_run_cnt_{0};
 
     std::set<uint32_t>             seen_publishers_;
+    std::set<uint32_t>             finalized_run_ids_;
+    std::map<uint32_t, std::map<uint32_t, uint64_t>> finalized_max_seq_;
     std::map<uint32_t, RunTracker> active_runs_;
     uint32_t                       cached_run_id_        = 0;
     RunTracker*                    cached_run_ptr_       = nullptr;
@@ -1250,13 +1421,24 @@ inline void pace_until_ns(uint64_t target_ns, uint32_t pace_quantum_us = 200) no
     const uint64_t now = steady_now_ns();
     if (now >= target_ns) return;
 #ifdef _WIN32
-    (void)pace_quantum_us;
+    const uint64_t rem = target_ns - now;
+    if (pace_quantum_us > 0) {
+        // timeBeginPeriod(1) 기준 1.5ms 양자화 수면 -> 다중 Pub 환경 스핀 CPU 0%
+        const uint64_t win_quantum_ns =
+            std::max<uint64_t>(static_cast<uint64_t>(pace_quantum_us) * 1000ULL, 1500000ULL);
+        if (rem < win_quantum_ns) return;
+        DWORD sleep_ms = static_cast<DWORD>(rem / 1000000ULL);
+        if (sleep_ms > 1) --sleep_ms;
+        if (sleep_ms == 0) sleep_ms = 1;
+        ::Sleep(sleep_ms);
+        return;
+    }
     while (!g_sig_stop.load(std::memory_order_relaxed)) {
         const uint64_t cur = steady_now_ns();
         if (cur >= target_ns) break;
         const uint64_t left = target_ns - cur;
-        if (left > 2500000ULL) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (left > 2000000ULL) {
+            ::Sleep(1);
         } else {
             std::this_thread::yield();
         }
@@ -1287,8 +1469,12 @@ struct Config {
     int apps=20, hf_topics=1, overlap=1, node_index=-1;
     bool topology_duplex = false;
     int topo_hf_receivers = -1, topo_lf_topics = 4, topo_lf_rate = 5;
+    int topo_burst_cycles = 0;
     std::string topo_layout = "balanced";
     bool sync_route = false;
+    uint32_t writer_lock_wait_us  = IpcRingBridge::kDefaultSyncWriterWaitUs;
+    uint32_t send_retry_limit     = 0;
+    uint32_t send_retry_budget_us = 50000;
     std::string role       = "bench";
     int         domain_id  = 77;
     std::string topic      = "SensorPoseTopic";
@@ -1365,7 +1551,9 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " --role <host|agent|pub|sub|sup|pubsub|bench|mixed|chaos|idle|sustained|burst-cycle> [options]\n"
         << "  --role topology --apps N --hf-topics N --overlap N --pubs N\n"
-        << "  --duplex --topo-hf-receivers N --lf-topics N --lf-rate N --topology-layout balanced|hotspot\n"
+        << "  --duplex --topo-hf-receivers N --lf-topics N --lf-rate N --topology-layout balanced|hotspot|same|disjoint --topo-burst-cycles N\n"
+        << "  --writer-lock-wait-us <us> SyncTopicRoute writer lock wait cap (default: 250, 0=trylock)\n"
+        << "  --send-retry-limit <n>     App-level retry attempts for retryable statuses (default: 0)\n"
         << "  --domain <id>              SHM domain id (default: 77)\n"
         << "  --topic <name>             Topic name (default: SensorPoseTopic)\n"
         << "  --channel <shm|udp>        Transport channel for pub/sub (default: shm)\n"
@@ -1419,7 +1607,11 @@ Config parse_args(int argc, char* argv[]) {
         else if (a == "--topo-hf-receivers") c.topo_hf_receivers=std::stoi(need());
         else if (a == "--lf-topics") c.topo_lf_topics=std::stoi(need());
         else if (a == "--lf-rate") c.topo_lf_rate=std::stoi(need());
+        else if (a == "--topo-burst-cycles") c.topo_burst_cycles=std::stoi(need());
         else if (a == "--topology-layout") c.topo_layout=need();
+        else if (a == "--writer-lock-wait-us") c.writer_lock_wait_us=static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--send-retry-limit") c.send_retry_limit=static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--send-retry-budget-us") c.send_retry_budget_us=static_cast<uint32_t>(std::stoul(need()));
         else if (a == "--apps") c.apps=std::stoi(need());
         else if (a == "--hf-topics") c.hf_topics=std::stoi(need());
         else if (a == "--overlap") c.overlap=std::stoi(need());
@@ -1495,7 +1687,10 @@ Config parse_args(int argc, char* argv[]) {
 
 NodeOptions make_node_options(const Config& cfg, bool is_host) {
     NodeOptions o;
-    o.sync_route = cfg.sync_route;
+    o.sync_route           = cfg.sync_route;
+    o.writer_lock_wait_us  = cfg.writer_lock_wait_us;
+    o.send_retry_limit     = cfg.send_retry_limit;
+    o.send_retry_budget_us = cfg.send_retry_budget_us;
     o.domain_id                 = cfg.domain_id;
     o.topic_name                = cfg.topic;
     o.is_host                   = is_host;
@@ -1564,6 +1759,13 @@ void write_stats_file(const std::string& path,
         << " RSS_KB " << res.rss_kb
         << " PSS_KB " << res.pss_kb << "\n";
 
+    ofs << "EXTRA " << node.late_after_finalize() << " " << node.late_dup_after_finalize()
+        << " " << node.send_retries() << " " << node.retry_success() << " " << node.retry_fail()
+        << " " << node.recovered_notifications()
+        << " " << std::fixed << std::setprecision(2)
+        << node.doorbell_delay_avg_us() << " " << node.doorbell_delay_p99_us()
+        << " " << node.doorbell_delay_max_us() << "\n";
+
     if (node.send_latency().count() || node.send_failures()) {
         ofs << "SEND " << node.send_failures() << " ";
         node.send_latency().write_compact(ofs);
@@ -1602,6 +1804,15 @@ void write_stats_file(const std::string& path,
 
 struct ParsedStats {
     uint64_t send_failures = 0;
+    uint64_t send_retries  = 0;
+    uint64_t retry_success = 0;
+    uint64_t retry_fail    = 0;
+    uint64_t late_after_finalize = 0;
+    uint64_t late_dup_after_finalize = 0;
+    uint64_t recovered_notifications = 0;
+    double   db_delay_avg_us = 0.0;
+    double   db_delay_p99_us = 0.0;
+    double   db_delay_max_us = 0.0;
     std::shared_ptr<LatencyHistogram> send_latency;
     std::string role;
     uint32_t pid = 0;
@@ -1632,6 +1843,11 @@ ParsedStats load_stats_file(const std::string& path) {
                 >> k >> ps.ov_sk >> k >> ps.bp_waits
                 >> k >> ps.max_occ >> k >> ps.pubs_seen
                 >> k >> ps.cpu_us >> k >> ps.rss_kb >> k >> ps.pss_kb;
+        } else if (tag == "EXTRA") {
+            iss >> ps.late_after_finalize >> ps.late_dup_after_finalize
+                >> ps.send_retries >> ps.retry_success >> ps.retry_fail
+                >> ps.recovered_notifications
+                >> ps.db_delay_avg_us >> ps.db_delay_p99_us >> ps.db_delay_max_us;
         } else if (tag == "SEND") {
             iss >> ps.send_failures;
             ps.send_latency = std::make_shared<LatencyHistogram>();
@@ -2533,7 +2749,8 @@ int run_bench_suite(const Config& cfg) {
     uint64_t total_cpu_us = host_st.cpu_us;
     uint64_t pub_cpu_us   = 0;
     uint64_t sub_cpu_us   = 0;
-    uint64_t total_pub_cnt = 0, total_doorbells = 0, total_bp_waits = 0;
+    uint64_t total_pub_cnt = 0, total_doorbells = 0, total_bp_waits = 0, total_rec_db = 0;
+    double   max_db_delay_avg = 0.0, max_db_delay_p99 = 0.0;
     std::map<uint32_t, PubRunRecord> pub_run_map;
     for (auto& p : pubs) {
         ParsedStats pst = load_stats_file(p.stats_file);
@@ -2543,6 +2760,9 @@ int run_bench_suite(const Config& cfg) {
         total_pub_cnt   += pst.pub;
         total_doorbells += pst.doorbell;
         total_bp_waits  += pst.bp_waits;
+        total_rec_db    += pst.recovered_notifications;
+        if (pst.db_delay_avg_us > max_db_delay_avg) max_db_delay_avg = pst.db_delay_avg_us;
+        if (pst.db_delay_p99_us > max_db_delay_p99) max_db_delay_p99 = pst.db_delay_p99_us;
         for (const auto& pr : pst.pub_runs) {
             auto& dst = pub_run_map[pr.run_id];
             if (dst.run_id == 0) {
@@ -2571,6 +2791,7 @@ int run_bench_suite(const Config& cfg) {
 
     uint64_t sum_sub_pss_kb = 0, sub_loaded = 0;
     uint64_t total_corrupt  = 0, total_self_echo = 0, total_loss = 0, total_ov_ev = 0, total_ov_sk = 0;
+    uint64_t total_late_fin = 0, total_late_dup = 0;
     uint64_t total_expected_msgs = 0, total_received_msgs = 0;
     uint64_t slow_sub_recv = 0, slow_sub_ov = 0;
 
@@ -2581,6 +2802,8 @@ int run_bench_suite(const Config& cfg) {
         total_cpu_us    += st.cpu_us;
         total_corrupt   += st.corrupt;
         total_self_echo += st.self_echo;
+        total_late_fin  += st.late_after_finalize;
+        total_late_dup  += st.late_dup_after_finalize;
         if (st.pid != 0) {
             sum_sub_pss_kb += st.pss_kb;
             ++sub_loaded;
@@ -2601,7 +2824,7 @@ int run_bench_suite(const Config& cfg) {
             a.sum_ov_sk   += r.overrun_skipped;
             if (r.first_recv_ns > 0 && r.first_recv_ns < a.min_first_ns) a.min_first_ns = r.first_recv_ns;
             if (r.last_recv_ns > a.max_last_ns) a.max_last_ns = r.last_recv_ns;
-            a.pooled_hist.merge(r.hist);
+            r.hist.merge_into(a.pooled_hist);
         }
     }
 
@@ -2687,6 +2910,8 @@ int run_bench_suite(const Config& cfg) {
                       (total_loss == 0) &&
                       (total_corrupt == 0) &&
                       (total_self_echo == 0) &&
+                      (total_late_fin == 0) &&
+                      (total_late_dup == 0) &&
                       (cfg.allow_overrun || total_ov_ev == 0);
 
     std::cout << std::string(112, '-') << "\n"
@@ -2732,6 +2957,11 @@ int run_bench_suite(const Config& cfg) {
               << ",\"avg_us\":" << std::setprecision(2) << last_avg_us
               << ",\"p99_us\":" << std::setprecision(2) << last_p99_us
               << ",\"p999_us\":" << std::setprecision(2) << last_p999_us
+              << ",\"late_after_finalize\":" << total_late_fin
+              << ",\"late_duplicates\":" << total_late_dup
+              << ",\"recovered_notifications\":" << total_rec_db
+              << ",\"doorbell_delay_avg_us\":" << std::setprecision(2) << max_db_delay_avg
+              << ",\"doorbell_delay_p99_us\":" << std::setprecision(2) << max_db_delay_p99
               << ",\"doorbell_pct\":" << std::setprecision(3) << db_ratio
               << ",\"max_ring_occ_pct\":" << std::setprecision(2) << max_occ_pct
               << ",\"pub_cpu_pct\":" << std::setprecision(2) << pub_cpu_pct
@@ -2833,8 +3063,11 @@ int run_sustained_suite(const Config& cfg) {
 
     std::vector<ParsedStats> sub_stats;
     sub_stats.reserve(subs.size());
+    uint64_t total_late_fin = 0, total_late_dup = 0;
     for (auto& s : subs) {
         sub_stats.push_back(load_stats_file(s.stats_file));
+        total_late_fin += sub_stats.back().late_after_finalize;
+        total_late_dup += sub_stats.back().late_dup_after_finalize;
         std::remove(s.stats_file.c_str());
     }
 
@@ -2857,6 +3090,7 @@ int run_sustained_suite(const Config& cfg) {
               << std::string(126, '-') << "\n";
 
     bool overall_pass = pub_finished && total_runs > 0 &&
+                        total_late_fin == 0 && total_late_dup == 0 &&
                         pub_st.pub_runs.size() == static_cast<size_t>(total_runs);
     size_t run_index = 0;
     uint64_t pss_first_kb = 0, pss_last_kb = 0;
@@ -2889,7 +3123,7 @@ int run_sustained_suite(const Config& cfg) {
                 if (r->pss_kb > 0) { pss_sum += r->pss_kb; ++pss_cnt; }
                 if (r->p99_1s_min_us > 0.0 && r->p99_1s_min_us < p99_1s_min) p99_1s_min = r->p99_1s_min_us;
                 if (r->p99_1s_max_us > p99_1s_max) p99_1s_max = r->p99_1s_max_us;
-                pooled.merge(r->hist);
+                r->hist.merge_into(pooled);
             }
         }
         const uint64_t loss = (exp_tot > recv_tot) ? (exp_tot - recv_tot) : 0;
@@ -2921,7 +3155,7 @@ int run_sustained_suite(const Config& cfg) {
             (!pr.target_count || pr.count == pr.target_count) &&
             counts_ok && it != sub_by_run.end() && it->second.size() == static_cast<size_t>(cfg.subs) &&
             dup_tot == 0 && corrupt_tot == 0 && echo_tot == 0 && recv_tot <= exp_tot &&
-            (!is_strict || (loss == 0 && ov_ev == 0 && ov_sk == 0));
+            (!is_strict || (rate_met && loss == 0 && ov_ev == 0 && ov_sk == 0));
         ++run_index;
         if (!stage_pass) overall_pass = false;
 
@@ -2981,6 +3215,10 @@ int run_sustained_suite(const Config& cfg) {
                   << ",\"p999_us\":" << std::setprecision(2) << pooled.percentile_us(0.999)
                   << ",\"p99_1s_min_us\":" << std::setprecision(1) << (p99_1s_min < 1e17 ? p99_1s_min : 0.0)
                   << ",\"p99_1s_max_us\":" << std::setprecision(1) << p99_1s_max
+                  << ",\"late_after_finalize\":" << total_late_fin
+                  << ",\"late_duplicates\":" << total_late_dup
+                  << ",\"doorbell_delay_avg_us\":" << std::setprecision(2) << pub_st.db_delay_avg_us
+                  << ",\"doorbell_delay_p99_us\":" << std::setprecision(2) << pub_st.db_delay_p99_us
                   << ",\"doorbell_pct\":" << std::setprecision(3) << db_pct
                   << ",\"max_ring_occ_pct\":" << std::setprecision(2) << occ_pct
                   << ",\"pub_cpu_pct\":" << std::setprecision(2) << pub_cpu_pct
@@ -3089,8 +3327,11 @@ int run_burst_cycle_suite(const Config& cfg) {
 
     std::vector<ParsedStats> sub_stats;
     sub_stats.reserve(subs.size());
+    uint64_t total_late_fin = 0, total_late_dup = 0;
     for (auto& s : subs) {
         sub_stats.push_back(load_stats_file(s.stats_file));
+        total_late_fin += sub_stats.back().late_after_finalize;
+        total_late_dup += sub_stats.back().late_dup_after_finalize;
         std::remove(s.stats_file.c_str());
     }
 
@@ -3117,7 +3358,9 @@ int run_burst_cycle_suite(const Config& cfg) {
               << "Status\n"
               << std::string(126, '-') << "\n";
 
-    bool overall_pass = pub_finished && total_runs > 0 && pub_by_stage.size() == cfg.counts.size() &&
+    bool overall_pass = pub_finished && total_runs > 0 &&
+                        total_late_fin == 0 && total_late_dup == 0 &&
+                        pub_by_stage.size() == cfg.counts.size() &&
                         pub_st.pub_runs.size() == static_cast<size_t>(total_runs);
     uint64_t pss_first_kb = 0, pss_last_kb = 0;
 
@@ -3166,7 +3409,7 @@ int run_burst_cycle_suite(const Config& cfg) {
                     cyc_ov_ev      += r->overrun_events;
                     cyc_ov_sk      += r->overrun_skipped;
                     cyc_sub_cpu_us += r->run_cpu_us;
-                    cyc_hist.merge(r->hist);
+                    r->hist.merge_into(cyc_hist);
 
                     recv_tot    += r->received_count;
                     corrupt_tot += r->corrupt_count;
@@ -3180,7 +3423,7 @@ int run_burst_cycle_suite(const Config& cfg) {
                         ++rest_samples;
                     }
                     if (r->pss_kb > 0) { pss_sum += r->pss_kb; ++pss_cnt; }
-                    pooled.merge(r->hist);
+                    r->hist.merge_into(pooled);
                 }
             }
             const double s_ms = (max_sub_last_ns > pr->t0_ns)
@@ -3297,6 +3540,10 @@ int run_burst_cycle_suite(const Config& cfg) {
                   << ",\"avg_us\":" << std::setprecision(2) << pooled.avg_us()
                   << ",\"p99_us\":" << std::setprecision(2) << pooled.percentile_us(0.99)
                   << ",\"p999_us\":" << std::setprecision(2) << pooled.percentile_us(0.999)
+                  << ",\"late_after_finalize\":" << total_late_fin
+                  << ",\"late_duplicates\":" << total_late_dup
+                  << ",\"doorbell_delay_avg_us\":" << std::setprecision(2) << pub_st.db_delay_avg_us
+                  << ",\"doorbell_delay_p99_us\":" << std::setprecision(2) << pub_st.db_delay_p99_us
                   << ",\"doorbell_pct\":" << std::setprecision(3) << db_pct
                   << ",\"max_ring_occ_pct\":" << std::setprecision(2) << occ_pct
                   << ",\"rest_idle_cpu_per_proc_pct\":" << std::setprecision(3) << rest_cpu_per_proc_pct
@@ -3385,7 +3632,15 @@ int run_mixed_suite(const Config& cfg) {
     wait_for_ready_subs_barrier(cfg.domain_id, total_expected_subs, 15000);
 
     auto launch = [&](std::vector<std::string> args, const char* role, const std::string& file) {
-        if (cfg.sync_route) args.push_back("--sync-route");
+        if (cfg.sync_route) {
+            args.push_back("--sync-route");
+            args.push_back("--writer-lock-wait-us");
+            args.push_back(std::to_string(cfg.writer_lock_wait_us));
+            args.push_back("--send-retry-limit");
+            args.push_back(std::to_string(cfg.send_retry_limit));
+            args.push_back("--send-retry-budget-us");
+            args.push_back(std::to_string(cfg.send_retry_budget_us));
+        }
         return spawn_self(cfg.exe_path, args, role, file);
     };
     std::vector<ChildProc> hf_pubs;
@@ -3436,7 +3691,7 @@ int run_mixed_suite(const Config& cfg) {
     const double wall_sec = std::max(1e-6, static_cast<double>(steady_now_ns() - wall_t0) / 1e9);
 
     LatencyHistogram send_latency;
-    uint64_t send_failures = 0;
+    uint64_t send_failures = 0, send_retries = 0, retry_success = 0, retry_fail = 0;
     uint64_t hf_pub_total = 0, hf_db_total = 0, hf_bp_total = 0;
     uint64_t total_cpu_us = 0, idle_cpu_us = 0;
     ParsedStats host_st = load_stats_file(host_sf);
@@ -3447,6 +3702,9 @@ int run_mixed_suite(const Config& cfg) {
         ParsedStats st = load_stats_file(p.stats_file);
         if (st.send_latency) send_latency.merge(*st.send_latency);
         send_failures += st.send_failures;
+        send_retries  += st.send_retries;
+        retry_success += st.retry_success;
+        retry_fail    += st.retry_fail;
         hf_pub_total += st.pub;
         hf_db_total  += st.doorbell;
         hf_bp_total  += st.bp_waits;
@@ -3521,7 +3779,12 @@ int run_mixed_suite(const Config& cfg) {
               << ",\"sync_route\":" << (cfg.sync_route ? "true" : "false")
               << ",\"hf_target\":" << target << ",\"hf_published\":" << hf_pub_total
               << ",\"rate_met\":" << (rate_met ? "true" : "false")
+              << ",\"writer_lock_wait_us\":" << cfg.writer_lock_wait_us
+              << ",\"retry_limit\":" << cfg.send_retry_limit
               << ",\"send_failures\":" << send_failures
+              << ",\"send_retries\":" << send_retries
+              << ",\"retry_success\":" << retry_success
+              << ",\"retry_fail\":" << retry_fail
               << ",\"hf_api_samples\":" << send_latency.count()
               << ",\"hf_api_avg_us\":" << send_latency.avg_us()
               << ",\"hf_api_p99_us\":" << send_latency.percentile_us(0.99)
@@ -3807,55 +4070,290 @@ int run_idle_suite(const Config& cfg) {
     return pass ? 0 : 1;
 }
 
-// Exercise two topic routes on one bridge, including a legacy UDP peer on
-// the high-frequency topic. The callback represents nonblocking UDP delivery.
+// Exercise SyncTopicRoute & IpcRingBridge contracts:
+//  1) Dual Ring+UDP routing, legacy UDP peer, non-retryable partial UDP failure, control UDP
+//  2) Dynamic topic register/unregister (incl. 1-arg unregisterPeer reg_version BP invalidation),
+//     peer restart & slot reuse
+//  3) Doorbell failure injection (fail first 3 notifications -> automatic recovery < 250ms vs 500ms timeout)
+//  4) Coalescing-active multi-publisher + Backpressure saturation + post-lock HWM enforcement
 int run_route_check(const Config& cfg) {
-    ShmMapping::unlink_posix_if_needed(cfg.domain_id);
-    IpcRingBridge host, peer;
-    bool pass = host.start(cfg.domain_id, 31001, true) &&
-                peer.start(cfg.domain_id, 31002, false);
-    if (pass) {
-        const auto hi = hash_topic("route-high");
-        const auto lo = hash_topic("route-low");
-        SyncTopicRoute high(hi, TopicTransport::Ring), low(lo, TopicTransport::Udp);
-        high.registerPeer(host, 31002, true);
-        high.registerPeer(host, 31003, false);
-        low.registerPeer(host, 31002, true);
-        const uint32_t packet = 0x12345678u;
-        size_t legacy = 0, low_udp = 0;
-        auto udp = [&](uint16_t port, const void*, size_t len) {
-            if (len == 1) return true;
-            if (port == 31003) { ++legacy; return true; }
-            if (port == 31002) { ++low_udp; return true; }
-            return false;
-        };
-        const auto a = high.trySendStoredPacket(host, &packet, sizeof(packet), false, udp);
-        const auto b = low.trySendStoredPacket(host, &packet, sizeof(packet), false, udp);
-        uint64_t read_topic = 0;
-        uint32_t read_packet = 0;
-        size_t length = 0;
-        auto filter = [&](uint64_t topic) { return high.acceptsRing(topic) || low.acceptsRing(topic); };
-        const auto popped = peer.bus().try_pop_filtered(filter, current_pid(), 31002,
-            reinterpret_cast<uint8_t*>(&read_packet), sizeof(read_packet), length, &read_topic);
-        pass = a.complete() && a.ring_published && a.udp_sent == 1 &&
-               b.complete() && !b.ring_published && b.udp_sent == 1 &&
-               legacy == 1 && low_udp == 1 && popped == PopStatus::OK &&
-               read_topic == hi && read_packet == packet && length == sizeof(packet) &&
-               host.publishedCount() == 1;
-        auto fail_udp = [](uint16_t, const void*, size_t len) { return len == 1; };
-        const auto partial = high.trySendStoredPacket(host, &packet, sizeof(packet), false, fail_udp);
-        pass = pass && partial.status == SendStatus::UdpFailure && partial.ring_published &&
-               partial.udp_failed == 1 && !partial.retryable();
-        high.unregisterPeer(31003);
-        const auto control = high.trySendStoredPacket(host, &packet, sizeof(packet), true, udp);
-        pass = pass && control.complete() && !control.ring_published && control.udp_sent == 1 &&
-               host.publishedCount() == 2;
+    bool pass = true;
+    bool sub_basic_ok = false;
+    bool sub_dynamic_ok = false;
+    bool sub_doorbell_fail_ok = false;
+    bool sub_bp_sat_ok = false;
+    uint64_t db_failed_cnt = 0, db_recovered_cnt = 0;
+    uint64_t bp_sat_rejected = 0, bp_sat_published = 0, bp_sat_max_occ = 0;
+
+    // --- [1 & 2] Basic dual routing + Dynamic register/unregister + Peer restart/slot reuse ---
+    {
+        ShmMapping::unlink_posix_if_needed(cfg.domain_id);
+        IpcRingBridge host, peer;
+        bool ok = host.start(cfg.domain_id, 31001, true) &&
+                  peer.start(cfg.domain_id, 31002, false);
+        if (ok) {
+            const auto hi = hash_topic("route-high");
+            const auto lo = hash_topic("route-low");
+            SyncTopicRoute high(hi, TopicTransport::Ring, SyncSendPolicy{0u});
+            SyncTopicRoute low(lo, TopicTransport::Udp, SyncSendPolicy{0u});
+            high.registerPeer(host, 31002, true);
+            high.registerPeer(host, 31003, false);
+            low.registerPeer(host, 31002, true);
+            const uint32_t packet = 0x12345678u;
+            size_t legacy = 0, low_udp = 0;
+            auto udp = [&](uint16_t port, const void*, size_t len) {
+                if (len == 1) return true;
+                if (port == 31003) { ++legacy; return true; }
+                if (port == 31002) { ++low_udp; return true; }
+                return false;
+            };
+            const auto a = high.trySendStoredPacket(host, &packet, sizeof(packet), false, udp);
+            const auto b = low.trySendStoredPacket(host, &packet, sizeof(packet), false, udp);
+            uint64_t read_topic = 0;
+            uint32_t read_packet = 0;
+            size_t length = 0;
+            auto filter = [&](uint64_t topic) { return high.acceptsRing(topic) || low.acceptsRing(topic); };
+            const auto popped = peer.bus().try_pop_filtered(filter, current_pid(), 31002,
+                reinterpret_cast<uint8_t*>(&read_packet), sizeof(read_packet), length, &read_topic);
+            ok = a.complete() && a.ring_published && a.udp_sent == 1 &&
+                 b.complete() && !b.ring_published && b.udp_sent == 1 &&
+                 legacy == 1 && low_udp == 1 && popped == PopStatus::OK &&
+                 read_topic == hi && read_packet == packet && length == sizeof(packet) &&
+                 host.publishedCount() == 1;
+            auto fail_udp = [](uint16_t, const void*, size_t len) { return len == 1; };
+            const auto partial = high.trySendStoredPacket(host, &packet, sizeof(packet), false, fail_udp);
+            ok = ok && partial.status == SendStatus::UdpFailure && partial.ring_published &&
+                 partial.udp_failed == 1 && !partial.retryable();
+            high.unregisterPeer(host, 31003);
+            const auto control = high.trySendStoredPacket(host, &packet, sizeof(packet), true, udp);
+            ok = ok && control.complete() && !control.ring_published && control.udp_sent == 1 &&
+                 host.publishedCount() == 2;
+            sub_basic_ok = ok;
+
+            const uint64_t ver_before = high.registrationVersion();
+            high.unregisterPeer(31002);
+            const uint64_t ver_after_unreg = high.registrationVersion();
+            peer.stop();
+            bool dyn = (ver_after_unreg > ver_before) &&
+                       peer.start(cfg.domain_id, 31002, false);
+            high.registerPeer(host, 31002, true);
+            const uint64_t ver_after_reg = high.registrationVersion();
+            dyn = dyn && (ver_after_reg > ver_after_unreg);
+            const auto after_restart = high.trySendStoredPacket(host, &packet, sizeof(packet), false, udp);
+            size_t len2 = 0;
+            uint32_t read_pkt2 = 0;
+            uint64_t read_topic2 = 0;
+            const auto popped2 = peer.bus().try_pop_filtered(filter, current_pid(), 31002,
+                reinterpret_cast<uint8_t*>(&read_pkt2), sizeof(read_pkt2), len2, &read_topic2);
+            dyn = dyn && after_restart.complete() && after_restart.ring_published &&
+                  popped2 == PopStatus::OK && read_topic2 == hi && read_pkt2 == packet &&
+                  len2 == sizeof(packet) && host.publishedCount() == 3;
+            sub_dynamic_ok = dyn;
+        }
+        peer.stop();
+        host.stop();
+        ShmMapping::unlink_posix_if_needed(cfg.domain_id);
     }
-    peer.stop();
-    host.stop();
-    ShmMapping::unlink_posix_if_needed(cfg.domain_id);
-    std::cout << "PERF_JSON {\"test\":\"route_check\",\"pass\":"
-              << (pass ? "true" : "false") << "}\n";
+
+    // --- [3] Doorbell Failure Injection & Automatic Recovery ---
+    {
+        const int dom2 = cfg.domain_id + 1000;
+        ShmMapping::unlink_posix_if_needed(dom2);
+        ShmNativeSocket sub_sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        ShmNativeSocket pub_sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        uint16_t sub_port = 0, pub_port = 0;
+        bool sock_ok = (sub_sock != SHM_INVALID_NATIVE_SOCKET && pub_sock != SHM_INVALID_NATIVE_SOCKET);
+        if (sock_ok) {
+            configure_udp_socket_for_doorbell(sub_sock, 500);
+            configure_udp_socket_for_doorbell(pub_sock, 500);
+            sockaddr_in sa{}; sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sockaddr_in pa{}; pa.sin_family = AF_INET; pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (::bind(sub_sock, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0 &&
+                ::bind(pub_sock, reinterpret_cast<sockaddr*>(&pa), sizeof(pa)) == 0) {
+#ifdef _WIN32
+                int slen = sizeof(sa), plen = sizeof(pa);
+#else
+                socklen_t slen = sizeof(sa), plen = sizeof(pa);
+#endif
+                if (::getsockname(sub_sock, reinterpret_cast<sockaddr*>(&sa), &slen) == 0 &&
+                    ::getsockname(pub_sock, reinterpret_cast<sockaddr*>(&pa), &plen) == 0) {
+                    sub_port = ntohs(sa.sin_port);
+                    pub_port = ntohs(pa.sin_port);
+                }
+            }
+        }
+        if (sub_port != 0 && pub_port != 0) {
+            IpcRingBridge pub_b, sub_b;
+            if (pub_b.start(dom2, pub_port, true) && sub_b.start(dom2, sub_port, false)) {
+                sub_b.setIdlePollTimeoutMs(500);
+                std::atomic<int> inject_fails{3};
+                pub_b.enableDoorbellCoalescing(1000, 1, [&](uint16_t port, uint8_t byte) noexcept -> bool {
+                    if (inject_fails.fetch_sub(1, std::memory_order_acq_rel) > 0) {
+                        return false;
+                    }
+                    return send_udp_loopback_raw(pub_sock, port, &byte, 1);
+                });
+                const uint64_t tid = hash_topic("doorbell-fail-inject");
+                SyncTopicRoute route(tid, TopicTransport::Ring, SyncSendPolicy{250u});
+                route.registerPeer(pub_b, sub_port, true);
+
+                std::atomic<bool> sub_stop{false};
+                std::atomic<uint32_t> recv_val{0};
+                std::atomic<uint64_t> recv_ts{0};
+                std::thread sub_thr([&] {
+                    std::array<uint8_t, 64> ubuf{};
+                    auto flt = [&](uint64_t t) noexcept { return t == tid; };
+                    auto on_rx = [&](const uint8_t* d, size_t n) {
+                        if (n == sizeof(uint32_t)) {
+                            uint32_t v = 0;
+                            std::memcpy(&v, d, sizeof(v));
+                            recv_val.store(v, std::memory_order_release);
+                            recv_ts.store(steady_now_ns(), std::memory_order_release);
+                            sub_stop.store(true, std::memory_order_release);
+                        }
+                    };
+                    auto on_poll = [&](uint32_t ms) {
+                        configure_udp_socket_for_doorbell(sub_sock, ms ? ms : 1);
+                        (void)::recvfrom(sub_sock, reinterpret_cast<char*>(ubuf.data()),
+                                         static_cast<int>(ubuf.size()), 0, nullptr, nullptr);
+                    };
+                    while (!sub_stop.load(std::memory_order_acquire)) {
+                        sub_b.receiveOnce(flt, on_rx, []() {}, []() {}, on_poll);
+                    }
+                });
+
+                const uint64_t wait_dl = steady_now_ns() + 1000000000ULL;
+                while (!pub_b.bus().has_any_sleeper() && steady_now_ns() < wait_dl) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                const uint64_t send_ts = steady_now_ns();
+                const uint32_t payload = 0xCAFEBABEu;
+                auto send_udp = [&](uint16_t port, const void* data, size_t len) noexcept {
+                    return send_udp_loopback_raw(pub_sock, port, data, len);
+                };
+                const auto sr = route.trySendStoredPacket(pub_b, &payload, sizeof(payload), false, send_udp);
+
+                const uint64_t rx_dl = steady_now_ns() + 1500000000ULL;
+                while (!sub_stop.load(std::memory_order_acquire) && steady_now_ns() < rx_dl) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                sub_stop.store(true, std::memory_order_release);
+                const uint8_t wb = DOORBELL_BYTE;
+                send_udp_loopback_raw(pub_sock, sub_port, &wb, 1);
+                sub_thr.join();
+
+                const uint64_t wake_ms = (recv_ts.load() > send_ts)
+                    ? ((recv_ts.load() - send_ts) / 1000000ULL) : 9999ULL;
+                db_failed_cnt    = pub_b.failedNotifications();
+                db_recovered_cnt = pub_b.recoveredNotifications();
+                sub_doorbell_fail_ok = sr.complete() && (recv_val.load() == payload) &&
+                                       (db_failed_cnt == 3) && (db_recovered_cnt >= 1) &&
+                                       (wake_ms < 250ULL);
+            }
+            sub_b.stop();
+            pub_b.stop();
+        }
+        if (sub_sock != SHM_INVALID_NATIVE_SOCKET) {
+#ifdef _WIN32
+            ::closesocket(sub_sock);
+#else
+            ::close(sub_sock);
+#endif
+        }
+        if (pub_sock != SHM_INVALID_NATIVE_SOCKET) {
+#ifdef _WIN32
+            ::closesocket(pub_sock);
+#else
+            ::close(pub_sock);
+#endif
+        }
+        ShmMapping::unlink_posix_if_needed(dom2);
+    }
+
+    // --- [4] Coalescing-Active Multi-Pub + Backpressure Saturation + Post-Lock HWM Enforcement ---
+    {
+        const int dom3 = cfg.domain_id + 1001;
+        ShmMapping::unlink_posix_if_needed(dom3);
+        IpcRingBridge host, sub;
+        if (host.start(dom3, 31101, true) && sub.start(dom3, 31102, false)) {
+            BackpressureConfig bp{};
+            bp.enabled            = true;
+            bp.soft_watermark_pct = 0;
+            bp.high_watermark_pct = 1; // 1% of 16384 = 163 slots
+            bp.stale_grace_ms     = 5000;
+            host.setBackpressureConfig(bp);
+            host.enableDoorbellCoalescing(500, 1, [](uint16_t, uint8_t) noexcept { return true; });
+
+            const uint64_t tid = hash_topic("bp-saturation-topic");
+            SyncTopicRoute route(tid, TopicTransport::Ring, SyncSendPolicy{2000u});
+            route.registerPeer(host, 31102, true);
+
+            const uint64_t high_wm = (static_cast<uint64_t>(RING_SLOT_COUNT) * 1ULL) / 100ULL;
+            std::atomic<uint64_t> pub_ok{0}, bp_rej{0}, other_err{0};
+            std::vector<std::thread> writers;
+            for (int w = 0; w < 4; ++w) {
+                writers.emplace_back([&, w] {
+                    uint64_t msg = static_cast<uint64_t>(w + 1);
+                    auto noop_udp = [](uint16_t, const void*, size_t) noexcept { return true; };
+                    for (int k = 0; k < 100; ++k) {
+                        const auto res = route.trySendStoredPacket(host, &msg, sizeof(msg), false, noop_udp);
+                        if (res.complete()) {
+                            pub_ok.fetch_add(1, std::memory_order_relaxed);
+                        } else if (res.status == SendStatus::Backpressure) {
+                            bp_rej.fetch_add(1, std::memory_order_relaxed);
+                        } else if (res.status == SendStatus::RouteBusy || res.status == SendStatus::WriterBusy) {
+                            std::this_thread::yield();
+                        } else {
+                            other_err.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            for (auto& t : writers) t.join();
+
+            bp_sat_published = pub_ok.load();
+            bp_sat_rejected  = bp_rej.load();
+            bp_sat_max_occ   = host.bus().current_write_seq();
+            const bool strictly_bounded = (bp_sat_max_occ <= high_wm) &&
+                                          (bp_sat_published == bp_sat_max_occ) &&
+                                          (bp_sat_rejected > 0) &&
+                                          (other_err.load() == 0);
+
+            uint64_t drained = 0;
+            std::array<uint8_t, 64> buf{};
+            auto flt = [&](uint64_t t) noexcept { return t == tid; };
+            for (;;) {
+                size_t len = 0;
+                const auto st = sub.bus().try_pop_filtered(flt, current_pid(), 31102,
+                                                           buf.data(), buf.size(), len);
+                if (st == PopStatus::OK) ++drained;
+                else break;
+            }
+            sub.bus().publish_read_cursor();
+
+            uint64_t resume_msg = 0x9999ULL;
+            auto noop_udp = [](uint16_t, const void*, size_t) noexcept { return true; };
+            const auto resumed = route.trySendStoredPacket(host, &resume_msg, sizeof(resume_msg), false, noop_udp);
+            sub_bp_sat_ok = strictly_bounded && (drained == bp_sat_published) &&
+                            (sub.overrunCount() == 0) && resumed.complete();
+        }
+        sub.stop();
+        host.stop();
+        ShmMapping::unlink_posix_if_needed(dom3);
+    }
+
+    pass = sub_basic_ok && sub_dynamic_ok && sub_doorbell_fail_ok && sub_bp_sat_ok;
+    std::cout << "PERF_JSON {\"test\":\"route_check\""
+              << ",\"basic\":" << (sub_basic_ok ? "true" : "false")
+              << ",\"dynamic_restart\":" << (sub_dynamic_ok ? "true" : "false")
+              << ",\"doorbell_fail_recovery\":" << (sub_doorbell_fail_ok ? "true" : "false")
+              << ",\"doorbell_failed\":" << db_failed_cnt
+              << ",\"doorbell_recovered\":" << db_recovered_cnt
+              << ",\"bp_saturation_post_lock\":" << (sub_bp_sat_ok ? "true" : "false")
+              << ",\"bp_sat_published\":" << bp_sat_published
+              << ",\"bp_sat_rejected\":" << bp_sat_rejected
+              << ",\"bp_sat_max_occ\":" << bp_sat_max_occ
+              << ",\"pass\":" << (pass ? "true" : "false") << "}\n";
     return pass ? 0 : 1;
 }
 

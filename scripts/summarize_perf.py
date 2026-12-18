@@ -80,7 +80,7 @@ def main():
         for d in sust:
             gate = "HARD" if d.get("strict_gate") else "STRESS"
             st = "PASS" if d.get("pass") else "FAIL"
-            rmet = "YES" if d.get("rate_met", True) else "NO"
+            rmet = ("YES" if d["rate_met"] else "NO") if "rate_met" in d else "N/A"
             pt = f"{d.get('published', '-')}/{d.get('target_count', '-')}"
             asub = d.get("all_sub_ms", "-")
             if "pub_cpu_pct" in d and "sub_cpu_pct" in d:
@@ -147,21 +147,44 @@ def main():
             print(f"| idle | {det} | {cpu} | 0 traffic | {st} |")
         print()
 
+    rchecks = [r for r in recs if r.get("test") == "route_check"]
+    if rchecks:
+        print("### Route & Fault-Injection Contract Checks\n")
+        print("| Basic | DynamicRestart | DoorbellFailRecovery (Fail/Rec) | BPSatPostLock (Pub/Rej/MaxOcc) | Status |")
+        print("|---|---|---|---|---|")
+        for d in rchecks:
+            b_ok = d.get("basic", d.get("pass"))
+            dyn  = d.get("dynamic_restart", "-")
+            dbf  = f"{d.get('doorbell_fail_recovery', '-')} ({d.get('doorbell_failed', 0)}/{d.get('doorbell_recovered', 0)})" if "doorbell_fail_recovery" in d else "-"
+            bps  = f"{d.get('bp_saturation_post_lock', '-')} ({d.get('bp_sat_published', 0)}/{d.get('bp_sat_rejected', 0)}/{d.get('bp_sat_max_occ', 0)})" if "bp_saturation_post_lock" in d else "-"
+            print(f"| {b_ok} | {dyn} | {dbf} | {bps} | {'PASS' if d.get('pass') else 'FAIL'} |")
+        print()
+
     topology = [r for r in recs if r.get("test") == "topology" and not r.get("duplex")]
     if topology:
         print("### Topology (applications, publishers, topic memberships)\n")
-        print("| Apps | Pubs | Topics | Overlap | Coal min | Rate | Published | Recv/Expected | SendFail (Writer/BP) | API P99/Max us | CPU us | PSS KB | Status |")
-        print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        print("| Apps | Pubs | Topics | Overlap | Coal min | WLock/RetLim | Rate | Published | Recv/Expected | SendFail (W/BP/RetOk/RetFl) | API P99/Max us | CPU us | PSS KB | Status |")
+        print("|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|")
         for d in topology:
-            print(f"| {d['apps']} | {d['pubs']} | {d['topics']} | {d['overlap']} | {d['coalesce_min_peers']} | {d['rate']} | {d['published']} | {d['received']}/{d['expected']} | {d['send_failures']} ({d.get('writer_busy',0)}/{d.get('bp_rejected',0)}) | {d['api_p99_us']}/{d['api_max_us']} | {d['cpu_us']} | {d['total_pss_kb']} | {'PASS' if d['pass'] else 'FAIL'} |")
+            pol = f"{d.get('writer_lock_wait_us', '-')}/{d.get('retry_limit', '-')}"
+            txf = f"{d['send_failures']} ({d.get('writer_busy',0)}/{d.get('bp_rejected',0)}/{d.get('retry_success',0)}/{d.get('retry_fail',0)})"
+            print(f"| {d['apps']} | {d['pubs']} | {d['topics']} | {d['overlap']} | {d['coalesce_min_peers']} | {pol} | {d['rate']} | {d['published']} | {d['received']}/{d['expected']} | {txf} | {d['api_p99_us']}/{d['api_max_us']} | {d['cpu_us']} | {d['total_pss_kb']} | {'PASS' if d['pass'] else 'FAIL'} |")
         print()
     duplex = [r for r in recs if r.get("test") == "topology" and r.get("duplex")]
     if duplex:
         print("### Duplex IPC (every application sends and receives)\n")
-        print("| Apps (Tx/Rx OK) | HF pubs/subs | HF/LF topics | Layout | Coal min | HF rate | HF/LF published | LF recv/expected | Total recv/expected | HF/LF P99 us | Tx fail (Writer/BP) | CPU us | PSS KB | Status |")
-        print("|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        print("| Apps (Tx/Rx) | HF pub/sub | HF/LF top | Layout | Mode | WLock/RetLim | HF/LF pub | LF@Rest | Total recv/exp | HF P99/99.9 us | LF P99/99.9 us | DBDel Avg/P99 us | TxFail (W/BP/RetOk/RetFl) | CPU us | PSS KB | Status |")
+        print("|---:|---:|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---|")
         for d in duplex:
-            print(f"| {d['apps']} ({d['duplex_nodes']}) | {d['pubs']}/{d['hf_receivers']} | {d['topics']}/{d['lf_topics']} | {d['layout']} | {d['coalesce_min_peers']} | {d['rate']} | {d['published']}/{d['lf_published']} | {d['lf_received']}/{d['lf_expected']} | {d['received']}/{d['expected']} | {d['hf_p99_us']}/{d['lf_p99_us']} | {d['send_failures']} ({d['writer_busy']}/{d['bp_rejected']}) | {d['cpu_us']} | {d['total_pss_kb']} | {'PASS' if d['pass'] else 'FAIL'} |")
+            bcyc = d.get("burst_cycles", 0)
+            mode = f"Burst x{bcyc}" if bcyc else f"Rate {d['rate']}"
+            pol  = f"{d.get('writer_lock_wait_us', '-')}/{d.get('retry_limit', '-')}"
+            hfp  = f"{d['hf_p99_us']}/{d.get('hf_p999_us', '-')}"
+            lfp  = f"{d['lf_p99_us']}/{d.get('lf_p999_us', '-')}"
+            dbd  = f"{d.get('doorbell_delay_avg_us', '-')}/{d.get('doorbell_delay_p99_us', '-')}"
+            txf  = f"{d['send_failures']} ({d.get('writer_busy',0)}/{d.get('bp_rejected',0)}/{d.get('retry_success',0)}/{d.get('retry_fail',0)})"
+            lfr  = d.get("lf_during_hf_rest", 0)
+            print(f"| {d['apps']} ({d['duplex_nodes']}) | {d['pubs']}/{d['hf_receivers']} | {d['topics']}/{d['lf_topics']} | {d['layout']} | {mode} | {pol} | {d['published']}/{d['lf_published']} | {lfr} | {d['received']}/{d['expected']} | {hfp} | {lfp} | {dbd} | {txf} | {d['cpu_us']} | {d['total_pss_kb']} | {'PASS' if d['pass'] else 'FAIL'} |")
         print()
     return 0
 

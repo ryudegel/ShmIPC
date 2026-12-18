@@ -8,15 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       run_scale_and_coalesce:
-        description: "Run Linux Cross-Scale Coalescing, Burst A/B, Slow-Sub A/B & 60s Soak"
-        type: boolean
-        default: true
-      run_windows_scale:
-        description: "Run Windows MSVC 20-Sub Scale, Async & Mixed tests"
+        description: "Run identical Linux and Windows scale, coalescing, Slow-Sub, and soak suites"
         type: boolean
         default: true
       run_13stage_repeated:
-        description: "Run 13-stage Sustained & Burst+1s-Rest repeated suites"
+        description: "Run identical Linux and Windows 13-stage and duplex regression suites"
         type: boolean
         default: true
       repeated_subs:
@@ -48,9 +44,13 @@ on:
         type: string
         default: "35"
       pace_quantum_us:
-        description: "Linux pacing sleep quantum(us) (v3.2: 200)"
+        description: "Pacing quantum(us), same requested value on both platforms"
         type: string
         default: "200"
+      run_full_matrix:
+        description: "Run full Linux AND Windows 13-stage x 1/20/40/80/100 (10s sustained, 10-cycle burst) & duplex burst matrix"
+        type: boolean
+        default: false
 
 jobs:
   build-and-gate:
@@ -173,118 +173,51 @@ jobs:
           name: gate-logs-${{ strategy.job-index }}
           path: perf_logs/
 
-  scale-windows-msvc:
-    name: Windows MSVC Multi-Sub Scale & Mixed
-    runs-on: windows-latest
+  scale-and-coalesce:
+    name: ${{ matrix.name }} Scale, Mixed, Coalescing, Slow-Sub & Soak
+    runs-on: ${{ matrix.os }}
     needs: build-and-gate
-    timeout-minutes: 25
-    if: >-
-      always() &&
-      (needs.build-and-gate.result == 'success' || needs.build-and-gate.result == 'failure') &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_windows_scale))
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure & Build (Windows MSVC /EHsc /W4 /WX)
-        shell: pwsh
-        run: |
-          cmake -B build -A x64 `
-            -DSHM_IPC_STRICT_WARNINGS=ON `
-            -DSHM_IPC_DISABLE_BOOST=ON
-          cmake --build build --config Release
-
-      - name: Run Windows Multi-Sub Bench, Burst & Mixed (Fail-Safe)
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p perf_logs
-          BIN=./build/Release/shm_ring_test.exe
-          OUT="perf_logs/scale_windows_msvc.log"
-          JSONL="perf_logs/scale_windows_msvc.jsonl"
-          : > "$OUT"
-          FAILURES=0
-
-          run_case() {
-            local title="$1"; shift
-            echo "=== ${title} ===" | tee -a "$OUT"
-            if ! "$@" 2>&1 | tee -a "$OUT"; then
-              echo "[CASE_FAILED] ${title}" | tee -a "$OUT"
-              FAILURES=$((FAILURES + 1))
-            fi
-          }
-
-          run_case "Win 20 Subs 5k/s Direct"  "$BIN" --role bench --domain 70 --subs 20 --sizes 1400 --counts 10000 --rate 5000  --coalesce-us 1000
-          run_case "Win 20 Subs 10k/s Direct" "$BIN" --role bench --domain 71 --subs 20 --sizes 1400 --counts 10000 --rate 10000 --coalesce-us 1000
-          run_case "Win 20 Subs 10k/s Async"  "$BIN" --role bench --domain 72 --subs 20 --sizes 1400 --counts 10000 --rate 10000 --coalesce-us 1000 --via-async-queue
-          run_case "Win 20 Subs 25k/s Direct" "$BIN" --role bench --domain 73 --subs 20 --sizes 1400 --counts 25000 --rate 25000 --coalesce-us 1000
-          run_case "Win 20 Subs Burst 25k (Soft 35%)" "$BIN" --role bench --domain 74 --subs 20 --sizes 1400 --counts 25000 --rate 0 --coalesce-us 1000 --bp-soft-pct 35
-          run_case "Win Mixed 10 HF + 4 LF + 4 Idle" "$BIN" --role mixed --domain 75 --hf-pubs 2 --hf-subs 10 --lf-subs 4 --idle-subs 4 --rate 10000 --duration 5 --coalesce-us 1000
-          run_case "Win Sync route 20 HF + 4 LF + 4 Idle, 25k/s" "$BIN" --role mixed --sync-route --domain 76 --hf-pubs 1 --hf-subs 20 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 10 --coalesce-us 1000
-
-          run_case "Duplex apps=5 HF pubs=0 HF subs=0 topics=1 LF topics=5 layout=balanced min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 5 --pubs 0 --hf-topics 1 --topo-hf-receivers 0 --overlap 1 --lf-topics 5 --lf-rate 5 --topology-layout balanced --rate 0 --duration 5 --coalesce-min-peers 16
-          run_case "Duplex apps=5 HF pubs=1 HF subs=5 topics=1 LF topics=5 layout=balanced min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 5 --pubs 1 --hf-topics 1 --topo-hf-receivers 5 --overlap 1 --lf-topics 5 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
-          run_case "Duplex apps=20 HF pubs=2 HF subs=20 topics=5 LF topics=4 layout=balanced min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
-          run_case "Duplex apps=20 HF pubs=2 HF subs=20 topics=5 LF topics=4 layout=hotspot min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 16
-          run_case "Duplex apps=20 HF pubs=2 HF subs=20 topics=5 LF topics=4 layout=hotspot min=1" \
-            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 1
-          run_case "Duplex apps=40 HF pubs=40 HF subs=40 topics=10 LF topics=10 layout=balanced min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 40 --pubs 40 --hf-topics 10 --topo-hf-receivers 40 --overlap 2 --lf-topics 10 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
-          run_case "Duplex apps=80 HF pubs=2 HF subs=20 topics=20 LF topics=20 layout=balanced min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 80 --pubs 2 --hf-topics 20 --topo-hf-receivers 20 --overlap 1 --lf-topics 20 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
-          run_case "Duplex apps=100 HF pubs=1 HF subs=100 topics=1 LF topics=10 layout=balanced min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 100 --pubs 1 --hf-topics 1 --topo-hf-receivers 100 --overlap 1 --lf-topics 10 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
-          run_case "Duplex apps=100 HF pubs=5 HF subs=100 topics=20 LF topics=20 layout=hotspot min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 100 --pubs 5 --hf-topics 20 --topo-hf-receivers 100 --overlap 3 --lf-topics 20 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 16
-          run_case "Duplex apps=100 HF pubs=0 HF subs=0 topics=1 LF topics=20 layout=balanced min=16" \
-            "$BIN" --role topology --duplex --domain 87 --apps 100 --pubs 0 --hf-topics 1 --topo-hf-receivers 0 --overlap 1 --lf-topics 20 --lf-rate 20 --topology-layout balanced --rate 0 --duration 5 --coalesce-min-peers 16
-
-          grep '^PERF_JSON ' "$OUT" | sed 's/^PERF_JSON //' > "$JSONL" || true
-          exit "$FAILURES"
-
-      - name: Write Windows Scale Summary
-        if: always()
-        shell: bash
-        run: |
-          python3 scripts/summarize_perf.py --title "Windows MSVC Multi-Sub Scale & Mixed" perf_logs/scale_windows_msvc.jsonl >> "$GITHUB_STEP_SUMMARY" || true
-
-      - name: Upload Windows Scale Artifacts
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shmipc-scale-windows-logs
-          path: perf_logs/
-
-  scale-and-coalesce-linux:
-    name: Linux Cross-Scale Coalescing, Burst A/B, Slow-Sub A/B & 60s Soak
-    runs-on: ubuntu-latest
-    needs: build-and-gate
-    timeout-minutes: 40
+    timeout-minutes: 60
     if: >-
       always() &&
       (needs.build-and-gate.result == 'success' || needs.build-and-gate.result == 'failure') &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_scale_and_coalesce))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC Native
+            os: ubuntu-latest
+            tag: linux
+          - name: Windows MSVC Native
+            os: windows-latest
+            tag: windows
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Release (Linux GCC Native)
+      - name: Configure & Build (Linux Release)
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release \
-            -DSHM_IPC_STRICT_WARNINGS=ON \
-            -DSHM_IPC_DISABLE_BOOST=ON
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON
           cmake --build build -j
 
-      - name: Print Environment Info
+      - name: Configure & Build (Windows MSVC /EHsc /W4 /WX)
+        if: runner.os == 'Windows'
+        shell: bash
         run: |
-          echo "CPU Cores: $(nproc)"
-          df -h /dev/shm
+          cmake -B build -A x64 -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON
+          cmake --build build --config Release --parallel
 
-      - name: Run Cross-Scale Coalescing, Burst A/B, Slow-Sub A/B & 60s Soak
+      - name: Print Environment Info
+        shell: bash
+        run: |
+          python3 -c "import os, platform; print(platform.platform()); print('Logical CPU cores:', os.cpu_count())"
+          if [ "$RUNNER_OS" = "Linux" ]; then df -h /dev/shm; fi
+
+      - name: Run Scale, Mixed, Coalescing, Slow-Sub & Soak (shared test plan, fail-safe)
+        shell: bash
         env:
           COAL_US: ${{ inputs.coalesce_us || '1000' }}
           SOFT_BP: ${{ inputs.soft_bp_pct || '35' }}
@@ -292,8 +225,10 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p perf_logs
-          OUT="perf_logs/scale_coalesce_linux.log"
-          JSONL="perf_logs/scale_coalesce_linux.jsonl"
+          BIN=./build/shm_ring_test
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=./build/Release/shm_ring_test.exe; fi
+          OUT="perf_logs/scale_coalesce_${{ matrix.tag }}.log"
+          JSONL="perf_logs/scale_coalesce_${{ matrix.tag }}.jsonl"
           : > "$OUT"
           FAILURES=0
 
@@ -306,12 +241,20 @@ jobs:
             fi
           }
 
+          run_case "20 Subs 5k/s Direct"  "$BIN" --role bench --domain 70 --subs 20 --sizes 1400 --counts 10000 --rate 5000  --coalesce-us 1000
+          run_case "20 Subs 10k/s Direct" "$BIN" --role bench --domain 71 --subs 20 --sizes 1400 --counts 10000 --rate 10000 --coalesce-us 1000
+          run_case "20 Subs 10k/s Async"  "$BIN" --role bench --domain 72 --subs 20 --sizes 1400 --counts 10000 --rate 10000 --coalesce-us 1000 --via-async-queue
+          run_case "20 Subs 25k/s Direct" "$BIN" --role bench --domain 73 --subs 20 --sizes 1400 --counts 25000 --rate 25000 --coalesce-us 1000
+          run_case "20 Subs Burst 25k (Soft 35%)" "$BIN" --role bench --domain 74 --subs 20 --sizes 1400 --counts 25000 --rate 0 --coalesce-us 1000 --bp-soft-pct 35
+          run_case "Mixed 10 HF + 4 LF + 4 Idle" "$BIN" --role mixed --domain 75 --hf-pubs 2 --hf-subs 10 --lf-subs 4 --idle-subs 4 --rate 10000 --duration 5 --coalesce-us 1000
+          run_case "Sync route 20 HF + 4 LF + 4 Idle, 25k/s" "$BIN" --role mixed --sync-route --domain 76 --hf-pubs 1 --hf-subs 20 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 10 --coalesce-us 1000
+
           # [A] 6-stage Sustained Matrix (20..100 Subs, v3.2 default coal=1000us, quantum=200us)
           DOM=30
           for c in "5000 20 10000" "10000 20 15000" "25000 20 25000" "25000 40 25000" "25000 80 25000" "25000 100 25000"; do
             read -r RATE SUBS CNT <<< "$c"
             run_case "Sustained r=${RATE} s=${SUBS} c=${CNT} (coal=${COAL_US}us, q=${PACE_Q}us)" \
-              ./build/shm_ring_test --role bench --domain "$DOM" \
+              "$BIN" --role bench --domain "$DOM" \
                 --subs "$SUBS" --sizes 1400 --counts "$CNT" --rate "$RATE" \
                 --coalesce-us "${COAL_US}" --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}"
             DOM=$((DOM + 1))
@@ -321,7 +264,7 @@ jobs:
           for S in 20 40 80 100; do
             for C in 500 1000 2000; do
               run_case "Cross-Scale Coalesce s=${S} c=${C}us (25k/s)" \
-                ./build/shm_ring_test --role bench --domain "$DOM" \
+                "$BIN" --role bench --domain "$DOM" \
                   --subs "$S" --sizes 1400 --counts 25000 --rate 25000 \
                   --coalesce-us "$C" --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}"
               DOM=$((DOM + 1))
@@ -332,7 +275,7 @@ jobs:
           for S in 80 100; do
             for SB in 0 25 35; do
               run_case "Burst ${S} Subs SoftBP=${SB}% (Hard 80%)" \
-                ./build/shm_ring_test --role bench --domain "$DOM" \
+                "$BIN" --role bench --domain "$DOM" \
                   --subs "$S" --sizes 1400 --counts 25000 --rate 0 \
                   --coalesce-us "${COAL_US}" --bp-soft-pct "$SB"
               DOM=$((DOM + 1))
@@ -341,21 +284,21 @@ jobs:
 
           # [D] Slow Consumer Isolation A/B (19 Healthy + 1 Stalled 600ms, 25k/s)
           run_case "SlowSub Isolation (soft=25%, grace=300ms)" \
-            ./build/shm_ring_test --role bench --domain "$DOM" \
+            "$BIN" --role bench --domain "$DOM" \
               --subs 20 --slow-subs 1 --stall-ms 600 --stall-after 500 \
               --sizes 1400 --counts 10000 --rate 25000 \
               --coalesce-us "${COAL_US}" --bp-soft-pct 25 --bp-soft-grace-ms 0 --pace-quantum-us "${PACE_Q}"
           DOM=$((DOM + 1))
 
           run_case "SlowSub Isolation (soft=35%, grace=300ms)" \
-            ./build/shm_ring_test --role bench --domain "$DOM" \
+            "$BIN" --role bench --domain "$DOM" \
               --subs 20 --slow-subs 1 --stall-ms 600 --stall-after 500 \
               --sizes 1400 --counts 10000 --rate 25000 \
               --coalesce-us "${COAL_US}" --bp-soft-pct 35 --bp-soft-grace-ms 0 --pace-quantum-us "${PACE_Q}"
           DOM=$((DOM + 1))
 
           run_case "SlowSub Isolation (soft=35%, soft_grace=150ms)" \
-            ./build/shm_ring_test --role bench --domain "$DOM" \
+            "$BIN" --role bench --domain "$DOM" \
               --subs 20 --slow-subs 1 --stall-ms 600 --stall-after 500 \
               --sizes 1400 --counts 10000 --rate 25000 \
               --coalesce-us "${COAL_US}" --bp-soft-pct 35 --bp-soft-grace-ms 150 --pace-quantum-us "${PACE_Q}"
@@ -363,62 +306,87 @@ jobs:
 
           # [E] Multi-Pub High-Load + Same-Process 60s Soak + 30s Mixed Soak + 40-Sub Idle
           run_case "Multi-Pub High-Load (4 Pubs x 6250/s -> 40 Subs)" \
-            ./build/shm_ring_test --role bench --domain "$DOM" \
+            "$BIN" --role bench --domain "$DOM" \
               --pubs 4 --subs 40 --sizes 1400 --counts 6250 --rate 6250 \
               --coalesce-us "${COAL_US}" --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}"
           DOM=$((DOM + 1))
 
           run_case "Same-Process Continuous Soak 60s (40 Subs @ 25k/s)" \
-            ./build/shm_ring_test --role sustained --domain "$DOM" \
+            "$BIN" --role sustained --domain "$DOM" \
               --subs 40 --size 1400 --rates 25000 --stage-sec 60 --warmup-sec 1 --rounds 1 \
               --coalesce-us "${COAL_US}" --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}"
           DOM=$((DOM + 1))
 
           run_case "Mixed Continuous Soak 30s (25k/s varied -> 40 HF + 8 LF UDP + 8 Idle 0/s)" \
-            ./build/shm_ring_test --role mixed --domain "$DOM" \
+            "$BIN" --role mixed --domain "$DOM" \
               --hf-pubs 2 --hf-subs 40 --lf-subs 8 --idle-subs 8 \
               --rate 25000 --duration 30 --coalesce-us "${COAL_US}" --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}"
           DOM=$((DOM + 1))
 
           run_case "Zero-Traffic Idle Check (40 Subs, 3s)" \
-            ./build/shm_ring_test --role idle --domain "$DOM" --subs 40 --duration 3
+            "$BIN" --role idle --domain "$DOM" --subs 40 --duration 3
 
           grep '^PERF_JSON ' "$OUT" | sed 's/^PERF_JSON //' > "$JSONL" || true
           exit "$FAILURES"
 
-      - name: Write Scale & Coalescing Summary
+      - name: Write Performance Summary
         if: always()
+        shell: bash
         run: |
-          python3 scripts/summarize_perf.py --title "Linux Cross-Scale Coalescing, Burst A/B, Slow-Sub A/B & 60s Soak" perf_logs/scale_coalesce_linux.jsonl >> "$GITHUB_STEP_SUMMARY" || true
+          python3 scripts/summarize_perf.py --title "${{ matrix.name }} Scale, Mixed, Coalescing, Slow-Sub & Soak" perf_logs/scale_coalesce_${{ matrix.tag }}.jsonl >> "$GITHUB_STEP_SUMMARY" || true
 
-      - name: Upload Scale & Coalescing Artifacts
+      - name: Upload Performance Artifacts
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: shmipc-scale-coalesce-logs
+          name: shmipc-scale-coalesce-${{ matrix.tag }}-logs
           path: perf_logs/
 
-  repeated-13stage-linux:
-    name: Linux 13-Stage Repeated Tests (Sustained & Burst+1s Rest)
-    runs-on: ubuntu-latest
+  repeated-13stage:
+    name: ${{ matrix.name }} 13-Stage & Duplex Regression
+    runs-on: ${{ matrix.os }}
     needs: build-and-gate
-    timeout-minutes: 45
+    timeout-minutes: 90
     if: >-
       always() &&
       (needs.build-and-gate.result == 'success' || needs.build-and-gate.result == 'failure') &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_13stage_repeated))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC Native
+            os: ubuntu-latest
+            tag: linux
+          - name: Windows MSVC Native
+            os: windows-latest
+            tag: windows
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Release (Linux GCC Native)
+      - name: Configure & Build (Linux Release)
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release \
-            -DSHM_IPC_STRICT_WARNINGS=ON \
-            -DSHM_IPC_DISABLE_BOOST=ON
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON
           cmake --build build -j
 
-      - name: Run 13-Stage Sustained & 13-Stage Burst+1s-Rest Repeated Suites
+      - name: Configure & Build (Windows MSVC /EHsc /W4 /WX)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cmake -B build -A x64 -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON
+          cmake --build build --config Release --parallel
+
+      - name: Print Environment Info
+        shell: bash
+        run: |
+          python3 -c "import os, platform; print(platform.platform()); print('Logical CPU cores:', os.cpu_count())"
+          if [ "$RUNNER_OS" = "Linux" ]; then df -h /dev/shm; fi
+
+      - name: Run 13-Stage & Duplex Regression (shared test plan, fail-safe)
+        shell: bash
         env:
           REP_SUBS: ${{ inputs.repeated_subs || '20' }}
           STAGE_SEC: ${{ inputs.sustained_stage_sec || '5' }}
@@ -431,8 +399,10 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p perf_logs
-          OUT="perf_logs/repeated_13stage_linux.log"
-          JSONL="perf_logs/repeated_13stage_linux.jsonl"
+          BIN=./build/shm_ring_test
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=./build/Release/shm_ring_test.exe; fi
+          OUT="perf_logs/repeated_13stage_${{ matrix.tag }}.log"
+          JSONL="perf_logs/repeated_13stage_${{ matrix.tag }}.jsonl"
           : > "$OUT"
           FAILURES=0
           RATES_13="100,1000,3000,5000,7000,10000,15000,20000,25000,30000,40000,50000,60000"
@@ -448,36 +418,54 @@ jobs:
 
           for S in 20 40 80 100; do
             run_case "Sync route Mixed 25k/s (${S} HF Subs)" \
-              ./build/shm_ring_test --role mixed --sync-route --domain 86 \
+              "$BIN" --role mixed --sync-route --domain 86 \
                 --hf-pubs 1 --hf-subs "$S" --lf-subs 4 --idle-subs 4 \
                 --rate 25000 --duration 10 --coalesce-us "${COAL_US}" --bp-soft-pct "${SOFT_BP}"
           done
 
           run_case "Duplex apps=5 HF pubs=0 HF subs=0 topics=1 LF topics=5 layout=balanced min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 5 --pubs 0 --hf-topics 1 --topo-hf-receivers 0 --overlap 1 --lf-topics 5 --lf-rate 5 --topology-layout balanced --rate 0 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 5 --pubs 0 --hf-topics 1 --topo-hf-receivers 0 --overlap 1 --lf-topics 5 --lf-rate 5 --topology-layout balanced --rate 0 --duration 5 --coalesce-min-peers 16
           run_case "Duplex apps=5 HF pubs=1 HF subs=5 topics=1 LF topics=5 layout=balanced min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 5 --pubs 1 --hf-topics 1 --topo-hf-receivers 5 --overlap 1 --lf-topics 5 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 5 --pubs 1 --hf-topics 1 --topo-hf-receivers 5 --overlap 1 --lf-topics 5 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
           run_case "Duplex apps=20 HF pubs=2 HF subs=20 topics=5 LF topics=4 layout=balanced min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
           run_case "Duplex apps=20 HF pubs=2 HF subs=20 topics=5 LF topics=4 layout=hotspot min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 16
           run_case "Duplex apps=20 HF pubs=2 HF subs=20 topics=5 LF topics=4 layout=hotspot min=1" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 1
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 1
+          run_case "Duplex apps=20 HF pubs=2 same layout (w=250us, retry=0)" \
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 5 --topology-layout same --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 250 --send-retry-limit 0
+          run_case "Duplex apps=20 HF pubs=2 disjoint layout (w=250us, retry=0)" \
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 1 --lf-topics 4 --lf-rate 5 --topology-layout disjoint --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 250 --send-retry-limit 0
+          run_case "A/B Policy: Duplex apps=20 pubs=2 (w=0us, retry=10)" \
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 0 --send-retry-limit 10
+          run_case "A/B Policy: Duplex apps=20 pubs=2 (w=250us, retry=0)" \
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 250 --send-retry-limit 0
+          run_case "A/B Policy: Duplex apps=20 pubs=2 (w=2000us, retry=0)" \
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 0
+          run_case "Duplex 25k Burst x3 + 1s Rest (20 apps, 2 pubs, LF active in HF rest)" \
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 10 --topology-layout balanced --count 25000 --topo-burst-cycles 3 --rest-ms 1000 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
           run_case "Duplex apps=40 HF pubs=40 HF subs=40 topics=10 LF topics=10 layout=balanced min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 40 --pubs 40 --hf-topics 10 --topo-hf-receivers 40 --overlap 2 --lf-topics 10 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 40 --pubs 40 --hf-topics 10 --topo-hf-receivers 40 --overlap 2 --lf-topics 10 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
           run_case "Duplex apps=80 HF pubs=2 HF subs=20 topics=20 LF topics=20 layout=balanced min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 80 --pubs 2 --hf-topics 20 --topo-hf-receivers 20 --overlap 1 --lf-topics 20 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 80 --pubs 2 --hf-topics 20 --topo-hf-receivers 20 --overlap 1 --lf-topics 20 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 0
           run_case "Duplex apps=100 HF pubs=1 HF subs=100 topics=1 LF topics=10 layout=balanced min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 100 --pubs 1 --hf-topics 1 --topo-hf-receivers 100 --overlap 1 --lf-topics 10 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 100 --pubs 1 --hf-topics 1 --topo-hf-receivers 100 --overlap 1 --lf-topics 10 --lf-rate 5 --topology-layout balanced --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 0
           run_case "Duplex apps=100 HF pubs=5 HF subs=100 topics=20 LF topics=20 layout=hotspot min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 100 --pubs 5 --hf-topics 20 --topo-hf-receivers 100 --overlap 3 --lf-topics 20 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 100 --pubs 5 --hf-topics 20 --topo-hf-receivers 100 --overlap 3 --lf-topics 20 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
           run_case "Duplex apps=100 HF pubs=0 HF subs=0 topics=1 LF topics=20 layout=balanced min=16" \
-            ./build/shm_ring_test --role topology --duplex --domain 87 --apps 100 --pubs 0 --hf-topics 1 --topo-hf-receivers 0 --overlap 1 --lf-topics 20 --lf-rate 20 --topology-layout balanced --rate 0 --duration 5 --coalesce-min-peers 16
+            "$BIN" --role topology --duplex --domain 87 --apps 100 --pubs 0 --hf-topics 1 --topo-hf-receivers 0 --overlap 1 --lf-topics 20 --lf-rate 20 --topology-layout balanced --rate 0 --duration 5 --coalesce-min-peers 16
+
+          # Preserve distinct historical Writer-wait settings on both OSes.
+          run_case "Duplex apps=20 HF pubs=2 HF subs=20 topics=5 LF topics=4 layout=hotspot min=16 (legacy 2000us)" \
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 0
+          run_case "Duplex apps=20 HF pubs=2 HF subs=20 topics=5 LF topics=4 layout=hotspot min=1 (legacy 2000us)" \
+            "$BIN" --role topology --duplex --domain 87 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5 --coalesce-min-peers 1 --writer-lock-wait-us 2000 --send-retry-limit 0
 
           # Dedicated repeated 25k burst regression (preserve all per-cycle records).
           for S in 1 20 40 80 100; do
             run_case "25k Burst regression (${S} Subs, 10 cycles, 1000ms rest)" \
-              ./build/shm_ring_test --role burst-cycle --domain 85 \
+              "$BIN" --role burst-cycle --domain 85 \
                 --subs "$S" --size 1400 --coalesce-us "${COAL_US}" \
                 --bp-soft-pct "${SOFT_BP}" --warmup-cycles 1 \
                 --counts 25000 --cycles 10 --rest-ms 1000 --strict-max-burst 25000
@@ -485,7 +473,7 @@ jobs:
 
           # [1] 13-Stage Sustained Rate (exact target_count, quantum sleep pacing)
           run_case "13-Stage Sustained (${REP_SUBS} Subs, ${STAGE_SEC}s/stage x ${ROUNDS} rounds)" \
-            ./build/shm_ring_test --role sustained --domain 80 \
+            "$BIN" --role sustained --domain 80 \
               --subs "${REP_SUBS}" --size 1400 --coalesce-us "${COAL_US}" \
               --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}" \
               --rates "${RATES_13}" --stage-sec "${STAGE_SEC}" --warmup-sec 1 --rounds "${ROUNDS}" \
@@ -493,7 +481,7 @@ jobs:
 
           # [2] 13-Stage Burst+1s-Rest (1 warmup cycle excluded from stats)
           run_case "13-Stage Burst+${REST_MS}ms-Rest (${REP_SUBS} Subs, ${CYCLES} cycles/stage)" \
-            ./build/shm_ring_test --role burst-cycle --domain 81 \
+            "$BIN" --role burst-cycle --domain 81 \
               --subs "${REP_SUBS}" --size 1400 --coalesce-us "${COAL_US}" \
               --bp-soft-pct "${SOFT_BP}" --warmup-cycles 1 \
               --counts "${RATES_13}" --cycles "${CYCLES}" --rest-ms "${REST_MS}" \
@@ -501,21 +489,21 @@ jobs:
 
           # [3] High-Sub 80-Sub & 100-Sub 13-Stage Verification (verify 7k+ CPU drop & rate_met=true)
           run_case "80-Sub 13-Stage Sustained (3s/stage, coal=${COAL_US}us, q=${PACE_Q}us)" \
-            ./build/shm_ring_test --role sustained --domain 82 \
+            "$BIN" --role sustained --domain 82 \
               --subs 80 --size 1400 --coalesce-us "${COAL_US}" \
               --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}" \
               --rates "${RATES_13}" --stage-sec 3 --warmup-sec 1 --rounds 1 \
               --strict-max-rate 25000
 
           run_case "80-Sub 13-Stage Burst+${REST_MS}ms-Rest (3 cycles/stage, warmup=1)" \
-            ./build/shm_ring_test --role burst-cycle --domain 83 \
+            "$BIN" --role burst-cycle --domain 83 \
               --subs 80 --size 1400 --coalesce-us "${COAL_US}" \
               --bp-soft-pct "${SOFT_BP}" --warmup-cycles 1 \
               --counts "${RATES_13}" --cycles 3 --rest-ms "${REST_MS}" \
               --strict-max-burst 25000
 
           run_case "100-Sub 13-Stage Sustained (3s/stage, coal=${COAL_US}us, q=${PACE_Q}us)" \
-            ./build/shm_ring_test --role sustained --domain 84 \
+            "$BIN" --role sustained --domain 84 \
               --subs 100 --size 1400 --coalesce-us "${COAL_US}" \
               --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}" \
               --rates "${RATES_13}" --stage-sec 3 --warmup-sec 1 --rounds 1 \
@@ -524,14 +512,131 @@ jobs:
           grep '^PERF_JSON ' "$OUT" | sed 's/^PERF_JSON //' > "$JSONL" || true
           exit "$FAILURES"
 
-      - name: Write 13-Stage Repeated Summary
+      - name: Write Performance Summary
         if: always()
+        shell: bash
         run: |
-          python3 scripts/summarize_perf.py --title "Linux 13-Stage Repeated Tests (Sustained & Burst+1s Rest)" perf_logs/repeated_13stage_linux.jsonl >> "$GITHUB_STEP_SUMMARY" || true
+          python3 scripts/summarize_perf.py --title "${{ matrix.name }} 13-Stage & Duplex Regression" perf_logs/repeated_13stage_${{ matrix.tag }}.jsonl >> "$GITHUB_STEP_SUMMARY" || true
 
-      - name: Upload 13-Stage Repeated Artifacts
+      - name: Upload Performance Artifacts
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: shmipc-13stage-repeated-logs
+          name: shmipc-13stage-repeated-${{ matrix.tag }}-logs
+          path: perf_logs/
+
+  full-matrix:
+    name: ${{ matrix.name }} Full 13-Stage & Duplex Burst Matrix
+    runs-on: ${{ matrix.os }}
+    needs: build-and-gate
+    timeout-minutes: 120
+    if: >-
+      always() &&
+      (needs.build-and-gate.result == 'success' || needs.build-and-gate.result == 'failure') &&
+      (github.event_name == 'workflow_dispatch' && inputs.run_full_matrix)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC Native
+            os: ubuntu-latest
+            tag: linux
+          - name: Windows MSVC Native
+            os: windows-latest
+            tag: windows
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (Linux Release)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON
+          cmake --build build -j
+
+      - name: Configure & Build (Windows MSVC /EHsc /W4 /WX)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cmake -B build -A x64 -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON
+          cmake --build build --config Release --parallel
+
+      - name: Print Environment Info
+        shell: bash
+        run: |
+          python3 -c "import os, platform; print(platform.platform()); print('Logical CPU cores:', os.cpu_count())"
+          if [ "$RUNNER_OS" = "Linux" ]; then df -h /dev/shm; fi
+
+      - name: Run Full 13-Stage & Duplex Burst Matrix (shared test plan, fail-safe)
+        shell: bash
+        env:
+          COAL_US: ${{ inputs.coalesce_us || '1000' }}
+          SOFT_BP: ${{ inputs.soft_bp_pct || '35' }}
+          PACE_Q: ${{ inputs.pace_quantum_us || '200' }}
+        run: |
+          set -uo pipefail
+          mkdir -p perf_logs
+          BIN=./build/shm_ring_test
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=./build/Release/shm_ring_test.exe; fi
+          OUT="perf_logs/full_matrix_${{ matrix.tag }}.log"
+          JSONL="perf_logs/full_matrix_${{ matrix.tag }}.jsonl"
+          : > "$OUT"
+          FAILURES=0
+          RATES_13="100,1000,3000,5000,7000,10000,15000,20000,25000,30000,40000,50000,60000"
+
+          run_case() {
+            local title="$1"; shift
+            echo "=== ${title} ===" | tee -a "$OUT"
+            if ! "$@" 2>&1 | tee -a "$OUT"; then
+              echo "[CASE_FAILED] ${title}" | tee -a "$OUT"
+              FAILURES=$((FAILURES + 1))
+            fi
+          }
+
+          # [1] Full 13-Stage Sustained (10s/stage) & Burst (10 cycles + 1s rest) across 1/20/40/80/100 Subs
+          for S in 1 20 40 80 100; do
+            run_case "Full 13-Stage Sustained (${S} Subs, 10s/stage)" \
+              "$BIN" --role sustained --domain 90 \
+                --subs "$S" --size 1400 --coalesce-us "${COAL_US}" \
+                --bp-soft-pct "${SOFT_BP}" --pace-quantum-us "${PACE_Q}" \
+                --rates "${RATES_13}" --stage-sec 10 --warmup-sec 1 --rounds 1 \
+                --strict-max-rate 25000
+
+            run_case "Full 13-Stage Burst+1s-Rest (${S} Subs, 10 cycles/stage)" \
+              "$BIN" --role burst-cycle --domain 91 \
+                --subs "$S" --size 1400 --coalesce-us "${COAL_US}" \
+                --bp-soft-pct "${SOFT_BP}" --warmup-cycles 1 \
+                --counts "${RATES_13}" --cycles 10 --rest-ms 1000 \
+                --strict-max-burst 25000
+          done
+
+          # [2] Selected multi-topic duplex 25k x 10-cycle repeated Burst layouts (independent publishers)
+          run_case "Duplex Burst 25k x10 (apps=20, pubs=1, same)" \
+            "$BIN" --role topology --duplex --domain 92 --apps 20 --pubs 1 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 10 --topology-layout same --count 25000 --topo-burst-cycles 10 --rest-ms 1000 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
+          run_case "Duplex Burst 25k x10 (apps=20, pubs=2, disjoint)" \
+            "$BIN" --role topology --duplex --domain 92 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 1 --lf-topics 4 --lf-rate 10 --topology-layout disjoint --count 25000 --topo-burst-cycles 10 --rest-ms 1000 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
+          run_case "Duplex Burst 25k x10 (apps=20, pubs=2, balanced)" \
+            "$BIN" --role topology --duplex --domain 92 --apps 20 --pubs 2 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 10 --topology-layout balanced --count 25000 --topo-burst-cycles 10 --rest-ms 1000 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
+          run_case "Duplex Burst 25k x10 (apps=20, pubs=5, hotspot)" \
+            "$BIN" --role topology --duplex --domain 92 --apps 20 --pubs 5 --hf-topics 5 --topo-hf-receivers 20 --overlap 2 --lf-topics 4 --lf-rate 20 --topology-layout hotspot --count 25000 --topo-burst-cycles 10 --rest-ms 1000 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
+          run_case "Duplex Burst 25k x10 (apps=40, pubs=40, balanced)" \
+            "$BIN" --role topology --duplex --domain 92 --apps 40 --pubs 40 --hf-topics 10 --topo-hf-receivers 40 --overlap 2 --lf-topics 10 --lf-rate 5 --topology-layout balanced --count 25000 --topo-burst-cycles 10 --rest-ms 1000 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
+          run_case "Duplex Burst 25k x10 (apps=100, pubs=5, hotspot)" \
+            "$BIN" --role topology --duplex --domain 92 --apps 100 --pubs 5 --hf-topics 20 --topo-hf-receivers 100 --overlap 3 --lf-topics 20 --lf-rate 20 --topology-layout hotspot --count 25000 --topo-burst-cycles 10 --rest-ms 1000 --coalesce-min-peers 16 --writer-lock-wait-us 2000 --send-retry-limit 10
+
+          grep '^PERF_JSON ' "$OUT" | sed 's/^PERF_JSON //' > "$JSONL" || true
+          exit "$FAILURES"
+
+      - name: Write Performance Summary
+        if: always()
+        shell: bash
+        run: |
+          python3 scripts/summarize_perf.py --title "${{ matrix.name }} Full 13-Stage & Duplex Burst Matrix" perf_logs/full_matrix_${{ matrix.tag }}.jsonl >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload Performance Artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shmipc-full-matrix-${{ matrix.tag }}-logs
           path: perf_logs/
