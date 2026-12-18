@@ -2,14 +2,16 @@
 // 동일 형상 단일 실행 파일 기반 ShmIPC 통합 검증 및 성능 시험 스위트 (Windows / Linux, C++17)
 //
 // 지원 역할 (--role):
-//   host   : 최우선 실행 (alias: agent). MPMC SHM 링 + SHM 토픽 피어 테이블 생성
-//   pub    : 토픽 발행 (단일 크기/개수, 크기×개수 매트릭스, 또는 연속/혼합 크기 발행)
-//   sub    : 토픽 구독/수신 (alias: sup). SHM 또는 UDP 채널 선택 가능 (--channel shm|udp)
-//   pubsub : 동시 발행 + 구독 (MPMC 및 자기 에코 0건 검증)
-//   bench  : [시험 1] 1 Host + 1 Pub + N Sub 크기×개수 레이턴시·처리량·CPU·점유율·Doorbell 검증
-//   mixed  : [시험 2] 고빈도 가변크기 SHM + 저빈도 UDP + 초당 0건 유휴 앱 혼재 통합 시험
-//   chaos  : [시험 3] 복수 Pub + 복수 Sub 동작 중 랜덤 응용 추가 / 정상 종료 / 강제 종료 시험
-//   idle   : [시험 4] 1 Host + N Sub 무부하(0 msg/s) 유휴 CPU 0% 검증 시험
+//   host        : 최우선 실행 (alias: agent). MPMC SHM 링 + SHM 토픽 피어 테이블 생성
+//   pub         : 토픽 발행 (단건/매트릭스/연속 발행)
+//   sub         : 토픽 구독/수신 (alias: sup). SHM 또는 UDP 채널 선택 가능 (--channel shm|udp)
+//   pubsub      : 동시 발행 + 구독 (MPMC 및 자기 에코 0건 검증)
+//   bench       : [시험 1] 1~M Pub + N Sub 크기×개수 레이턴시·처리량·CPU·점유율·Doorbell·SlowSub 격리 검증
+//   mixed       : [시험 2] 고빈도 가변크기 SHM + 저빈도 UDP + 초당 0건 유휴 앱 혼재 통합 시험
+//   chaos       : [시험 3] 복수 Pub + 복수 Sub 동작 중 랜덤 응용 추가 / 정상 종료 / 강제 종료 시험
+//   idle        : [시험 4] 1 Host + N Sub 무부하(0 msg/s) 유휴 CPU 0% 검증 시험
+//   sustained   : [시험 5] 13단계(100..60,000 msg/s) 초당 평균 정속 지속 반복 시험
+//   burst-cycle : [시험 6] 13단계(100..60,000건) 일괄 버스트 + 1초 휴지 반복 시험
 
 #include "ShmMpmcRing.hpp"
 #include "IpcRingBridge.hpp"
@@ -95,7 +97,7 @@ ProcResourceUsage get_self_resource_usage() noexcept {
         ULARGE_INTEGER k{}, us{};
         k.LowPart  = ft_kern.dwLowDateTime;  k.HighPart  = ft_kern.dwHighDateTime;
         us.LowPart = ft_user.dwLowDateTime;  us.HighPart = ft_user.dwHighDateTime;
-        u.cpu_us   = (k.QuadPart + us.QuadPart) / 10ULL; // 100ns -> 1us
+        u.cpu_us   = (k.QuadPart + us.QuadPart) / 10ULL;
     }
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof(pmc);
@@ -129,11 +131,8 @@ ProcResourceUsage get_self_resource_usage() noexcept {
 }
 
 // ============================================================================
-// 통합 로그-선형 레이턴시 히스토그램 (구독자 100개 전체 샘플 정확한 통합 P50/P95/P99/P99.9)
+// 통합 로그-선형 레이턴시 히스토그램 (전체 샘플 통합 P50/P95/P99/P99.9/Max)
 // ============================================================================
-// 0..1000us (1us 단위: 1000 버킷) + 1000..10000us (10us 단위: 900 버킷)
-// + 10000..100000us (100us 단위: 900 버킷) + 100000..5000000us (1000us 단위: 4900 버킷)
-// 총 7701 버킷 -> 61KB 고정, 프로세스 간 텍스트 직렬화는 non-zero 버킷만 출력해 수 KB
 class LatencyHistogram {
 public:
     static constexpr size_t kNumBuckets = 7701;
@@ -251,9 +250,9 @@ private:
 };
 
 // ============================================================================
-// SHM 토픽별 IPC 포트 관리 테이블 + 프로세스 기동 Barrier / 종료 신호 (Win/Linux)
+// SHM 토픽별 IPC 포트 관리 테이블 + 기동/스테이지 완료 Barrier / 종료 신호
 // ============================================================================
-constexpr uint32_t PEER_REG_MAGIC    = 0x50524533u; // "PRE3"
+constexpr uint32_t PEER_REG_MAGIC    = 0x50524534u; // "PRE4"
 constexpr uint32_t MAX_TOPICS_IN_REG = 16;
 constexpr uint32_t MAX_PEERS_PER_TOP = 128;
 
@@ -272,9 +271,10 @@ struct TopicPeerSlot {
 
 struct PeerRegistryShm {
     std::atomic<uint32_t> magic;
-    std::atomic<uint32_t> ready_sub_count; // 기동 완료 Barrier 카운터 (고정 sleep 제거)
-    std::atomic<uint32_t> stop_all_flag;   // 크로스플랫폼(특히 Windows) 즉시 정상 종료 플래그
+    std::atomic<uint32_t> ready_sub_count; // 기동 완료 Barrier 카운터
+    std::atomic<uint32_t> stop_all_flag;   // 크로스플랫폼 즉시 정상 종료 플래그
     uint32_t              reserved;
+    std::atomic<uint64_t> run_done_count;  // 스테이지/사이클 완료 동기화 Barrier 카운터
 #ifndef _WIN32
     pthread_mutex_t       mtx;
 #endif
@@ -288,7 +288,7 @@ public:
     bool open(int domain_id, bool create_mode) {
         close();
         const size_t sz = sizeof(PeerRegistryShm);
-        const std::string name = "shm_test_peer_reg_v3_d" + std::to_string(domain_id);
+        const std::string name = "shm_test_peer_reg_v4_d" + std::to_string(domain_id);
 #ifdef _WIN32
         const std::string wname = "Local\\" + name;
         if (create_mode) {
@@ -330,6 +330,7 @@ public:
                 ptr_->magic.store(0, std::memory_order_relaxed);
                 ptr_->ready_sub_count.store(0, std::memory_order_relaxed);
                 ptr_->stop_all_flag.store(0, std::memory_order_relaxed);
+                ptr_->run_done_count.store(0, std::memory_order_relaxed);
             }
         } else {
             for (int i = 0; i < 500; ++i) {
@@ -342,7 +343,7 @@ public:
             }
         }
 #ifdef _WIN32
-        if (!mtx_.init_named("shm_test_peer_reg_v3_mtx_d" + std::to_string(domain_id))) {
+        if (!mtx_.init_named("shm_test_peer_reg_v4_mtx_d" + std::to_string(domain_id))) {
             close();
             return false;
         }
@@ -357,7 +358,7 @@ public:
 
     static void unlink_posix(int domain_id) noexcept {
 #ifndef _WIN32
-        const std::string pname = "/shm_test_peer_reg_v3_d" + std::to_string(domain_id);
+        const std::string pname = "/shm_test_peer_reg_v4_d" + std::to_string(domain_id);
         ::shm_unlink(pname.c_str());
 #else
         (void)domain_id;
@@ -378,15 +379,18 @@ public:
     void mark_sub_ready() noexcept {
         if (ptr_) ptr_->ready_sub_count.fetch_add(1, std::memory_order_release);
     }
-
     uint32_t ready_sub_count() const noexcept {
         return ptr_ ? ptr_->ready_sub_count.load(std::memory_order_acquire) : 0;
     }
-
+    void mark_run_done() noexcept {
+        if (ptr_) ptr_->run_done_count.fetch_add(1, std::memory_order_release);
+    }
+    uint64_t run_done_count() const noexcept {
+        return ptr_ ? ptr_->run_done_count.load(std::memory_order_acquire) : 0;
+    }
     void request_stop_all() noexcept {
         if (ptr_) ptr_->stop_all_flag.store(1, std::memory_order_release);
     }
-
     bool is_stop_all_requested() const noexcept {
         return ptr_ && ptr_->stop_all_flag.load(std::memory_order_acquire) != 0;
     }
@@ -524,8 +528,8 @@ enum class TestMsgType : uint32_t {
 
 enum class VerifyMode : uint8_t {
     FAST64 = 0, // 64-bit 워드 XOR+회전 누적 (~15ns/1400B, 100% 비트 손상 탐지)
-    FNV    = 1, // 바이트 단위 FNV-1a (정밀 호환용)
-    NONE   = 2  // 페이로드 체크섬 생략 (순수 IPC 한계 측정용)
+    FNV    = 1, // 바이트 단위 FNV-1a
+    NONE   = 2  // 체크섬 생략
 };
 
 #pragma pack(push, 1)
@@ -581,7 +585,7 @@ inline uint64_t calc_payload_checksum(const uint8_t* data, size_t len,
 }
 
 // ============================================================================
-// Run 통계 구조체 (수신 스레드 무락 집계)
+// Run 통계 구조체 (수신 스레드 무락 집계 + 1초 창 드리프트 + Cold Wake-up)
 // ============================================================================
 struct LatencySummary {
     uint32_t run_id           = 0;
@@ -596,6 +600,12 @@ struct LatencySummary {
     uint64_t overrun_skipped  = 0;
     uint64_t first_recv_ns    = 0;
     uint64_t last_recv_ns     = 0;
+    uint64_t cold_wake_ns     = 0;     // seq==1 수신 지연 (1초 휴지 후 기상 지연)
+    uint64_t run_cpu_us       = 0;     // 이 Run 구간 중 소비된 CPU (us)
+    uint64_t rest_cpu_us      = 0;     // 직전 Run 종료 ~ 이 Run 시작 사이 휴지 CPU (us)
+    uint64_t pss_kb           = 0;     // Run 종료 시점 PSS (메모리 드리프트 추적)
+    double   p99_1s_min_us    = 0.0;   // 1초 창 P99 최솟값
+    double   p99_1s_max_us    = 0.0;   // 1초 창 P99 최댓값
     double   throughput_mps   = 0.0;
     LatencyHistogram hist;
 };
@@ -606,6 +616,9 @@ struct RunTracker {
     uint32_t expected_count   = 0;
     uint64_t first_recv_ns    = 0;
     uint64_t last_recv_ns     = 0;
+    uint64_t cold_wake_ns     = 0;
+    uint64_t start_cpu_us     = 0;
+    uint64_t rest_cpu_us      = 0;
     uint64_t received         = 0;
     uint64_t corrupt          = 0;
     uint64_t dups             = 0;
@@ -616,9 +629,33 @@ struct RunTracker {
     uint64_t last_pub_seq     = 0;
     std::map<uint32_t, uint64_t> extra_pub_seqs;
     LatencyHistogram hist;
-    bool finalized = false;
+    uint64_t         win_start_ns  = 0;
+    LatencyHistogram win_hist;
+    double           p99_1s_min_us = 1e18;
+    double           p99_1s_max_us = 0.0;
+    bool             has_1s_win    = false;
+    bool             finalized     = false;
 
-    LatencySummary finalize(uint64_t cur_ov_ev, uint64_t cur_ov_sk, uint64_t self_echoes) {
+    void flush_1s_window_if_needed(uint64_t now_ns, bool force) noexcept {
+        if (win_start_ns == 0) {
+            win_start_ns = now_ns;
+            return;
+        }
+        if (force || (now_ns > win_start_ns && (now_ns - win_start_ns) >= 1000000000ULL)) {
+            if (win_hist.count() > 0) {
+                const double p99 = win_hist.percentile_us(0.99);
+                if (p99 < p99_1s_min_us) p99_1s_min_us = p99;
+                if (p99 > p99_1s_max_us) p99_1s_max_us = p99;
+                has_1s_win = true;
+                win_hist.clear();
+            }
+            win_start_ns = now_ns;
+        }
+    }
+
+    LatencySummary finalize(uint64_t cur_ov_ev, uint64_t cur_ov_sk,
+                            uint64_t self_echoes, const ProcResourceUsage& res) {
+        flush_1s_window_if_needed(last_recv_ns, /*force=*/true);
         LatencySummary s;
         s.run_id          = run_id;
         s.msg_size        = msg_size;
@@ -631,6 +668,12 @@ struct RunTracker {
         s.overrun_skipped = (cur_ov_sk >= overrun_sk_base) ? (cur_ov_sk - overrun_sk_base) : 0;
         s.first_recv_ns   = first_recv_ns;
         s.last_recv_ns    = last_recv_ns;
+        s.cold_wake_ns    = cold_wake_ns;
+        s.run_cpu_us      = (res.cpu_us >= start_cpu_us) ? (res.cpu_us - start_cpu_us) : 0;
+        s.rest_cpu_us     = rest_cpu_us;
+        s.pss_kb          = res.pss_kb;
+        s.p99_1s_min_us   = has_1s_win ? p99_1s_min_us : 0.0;
+        s.p99_1s_max_us   = has_1s_win ? p99_1s_max_us : 0.0;
         if (expected_count > 0) {
             s.loss_count = (expected_count > received) ? (expected_count - received) : 0;
         } else {
@@ -653,12 +696,15 @@ struct NodeOptions {
     int        domain_id          = 77;
     std::string topic_name        = "SensorPoseTopic";
     bool       is_host            = false;
-    bool       use_shm_ring       = true;   // false면 저빈도/유휴 UDP 전용 채널
+    bool       use_shm_ring       = true;
     bool       verbose            = false;
     bool       mark_ready_as_sub  = false;
-    uint32_t   coalesce_us        = 2000;   // 기본 2ms Doorbell 병합
-    size_t     coalesce_min_peers = 16;     // 피어 >= 16일 때만 병합 (소수 피어는 즉시 20us)
-    uint32_t   idle_poll_ms       = 500;    // 유휴 CPU 0% 유지
+    bool       signal_run_done    = false;
+    uint32_t   coalesce_us        = 2000;
+    size_t     coalesce_min_peers = 16;
+    uint32_t   idle_poll_ms       = 500;
+    uint32_t   stall_ms           = 0;
+    uint32_t   stall_after        = 500;
     BackpressureConfig bp_cfg{};
 };
 
@@ -672,7 +718,6 @@ public:
     ~TestIpcNode() { stop(); }
 
     bool start() {
-        // 1) UDP 소켓 오픈 (포트 0 -> OS 자동 할당)
         sock_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (sock_ == SHM_INVALID_NATIVE_SOCKET) return false;
         configure_udp_socket_for_doorbell(sock_, opt_.idle_poll_ms);
@@ -696,7 +741,6 @@ public:
             my_port_ = ntohs(bound.sin_port);
         }
 
-        // 2) SHM 링 시작 (Host는 생성, 고빈도 앱은 Attach, 저빈도/유휴 UDP 전용 앱은 링 미연결)
         patch_.setBackpressureConfig(opt_.bp_cfg);
         patch_.setIdlePollTimeoutMs(opt_.idle_poll_ms);
         if (opt_.is_host || opt_.use_shm_ring) {
@@ -714,15 +758,12 @@ public:
             }
         }
 
-        // 3) SHM 토픽 피어 테이블 열기
         if (!peer_reg_.open(opt_.domain_id, opt_.is_host)) {
             patch_.stop();
             close_sock();
             return false;
         }
 
-        // 4) 최초 토픽 생성 시퀀스:
-        //    SHM 토픽 리스트 갱신(죽은 PID 삭제) -> 로컬 맵 로드 -> 기존 앱에 UDP 알림
         auto existing_ports = peer_reg_.register_topic_and_get_peers(topic_hash_, my_pid_, my_port_);
         {
             std::lock_guard<std::mutex> lk(peers_mtx_);
@@ -747,11 +788,9 @@ public:
             }
         }
 
-        // 5) 수신 스레드 시작
         running_.store(true, std::memory_order_release);
         recv_thread_ = std::thread(&TestIpcNode::recv_loop, this);
 
-        // 6) Barrier 완료 표시 (Sub 프로세스만 카운트)
         if (opt_.mark_ready_as_sub) {
             peer_reg_.mark_sub_ready();
         }
@@ -796,6 +835,8 @@ public:
         for (uint16_t p : active_ports) add_peer_locked(p);
     }
 
+    uint64_t current_run_done_count() const noexcept { return peer_reg_.run_done_count(); }
+
     bool is_stop_signaled() const noexcept {
         return stop_requested_.load(std::memory_order_acquire) ||
                peer_reg_.is_stop_all_requested();
@@ -823,20 +864,19 @@ public:
         return peers_.size();
     }
 
-    size_t distinct_publishers_seen() const noexcept {
-        return seen_publishers_.size();
-    }
+    size_t distinct_publishers_seen() const noexcept { return seen_publishers_.size(); }
 
-    // 주의: 반드시 stop() 이후(수신 스레드 종료 후) 호출하여 무락 안전성 보장
     std::vector<LatencySummary> collect_summaries_after_stop(bool finalize_open_runs = true) {
         std::vector<LatencySummary> res = finalized_summaries_;
         if (finalize_open_runs) {
+            const auto cur_res = get_self_resource_usage();
             for (auto& kv : active_runs_) {
                 if (!kv.second.finalized && kv.second.received > 0) {
                     res.push_back(kv.second.finalize(
                         patch_.overrunCount(),
                         patch_.overrunSkippedMsgs(),
-                        total_self_echo_.load(std::memory_order_relaxed)));
+                        total_self_echo_.load(std::memory_order_relaxed),
+                        cur_res));
                 }
             }
         }
@@ -856,7 +896,6 @@ private:
         peers_.push_back(patch_.makePeerEntry(port));
     }
 
-    // 수신 스레드 단독 실행 (stats_mtx_ 없음 -> 핫패스 락 0회!)
     void handle_packet(const uint8_t* data, size_t len, bool from_ring) {
         if (len < sizeof(TestPacketHeader)) return;
         TestPacketHeader hdr{};
@@ -879,37 +918,48 @@ private:
 
         if (type == TestMsgType::RUN_START) {
             auto& rt = active_runs_[hdr.run_id];
-            if (!rt.finalized && rt.received == 0) {
+            if (!rt.finalized && rt.received == 0 && rt.start_cpu_us == 0) {
+                const auto cur_res = get_self_resource_usage();
                 rt.run_id          = hdr.run_id;
                 rt.msg_size        = hdr.msg_size;
                 rt.expected_count  = hdr.expected_count;
                 rt.overrun_ev_base = patch_.overrunCount();
                 rt.overrun_sk_base = patch_.overrunSkippedMsgs();
+                rt.start_cpu_us    = cur_res.cpu_us;
+                if (has_prev_run_end_cpu_) {
+                    rt.rest_cpu_us = (cur_res.cpu_us >= prev_run_end_cpu_us_)
+                                         ? (cur_res.cpu_us - prev_run_end_cpu_us_) : 0;
+                }
             }
             return;
         }
         if (type == TestMsgType::RUN_END) {
             auto& rt = active_runs_[hdr.run_id];
-            // SHM 링 채널에서 오버런이 없다면 인밴드 FIFO RUN_END를 우선 대기.
-            // 단, UDP 백업이 도착했을 때 이미 expected_count를 모두 받았거나 마지막 수신 후 200ms 이상
-            // 유휴 상태(늦은 attach/누락 등)라면 무한 대기 방지를 위해 즉시 확정.
             if (opt_.use_shm_ring && !from_ring && patch_.overrunCount() == rt.overrun_ev_base) {
                 const uint64_t now_ns = steady_now_ns();
                 const bool idle_enough = (rt.last_recv_ns > 0 && now_ns > rt.last_recv_ns &&
                                          (now_ns - rt.last_recv_ns) >= 2000000000ULL);
-                const bool done_all    = (rt.expected_count > 0 && rt.received >= rt.expected_count);
+                const bool done_all    = (hdr.expected_count > 0 && rt.received >= hdr.expected_count);
                 if (!idle_enough && !done_all) return;
             }
             if (!rt.finalized) {
                 rt.run_id = hdr.run_id;
                 if (rt.msg_size == 0)       rt.msg_size       = hdr.msg_size;
-                if (rt.expected_count == 0) rt.expected_count = hdr.expected_count;
+                if (hdr.expected_count > 0) rt.expected_count = hdr.expected_count;
+                const auto cur_res = get_self_resource_usage();
+                prev_run_end_cpu_us_  = cur_res.cpu_us;
+                has_prev_run_end_cpu_ = true;
+
                 LatencySummary sum = rt.finalize(
                     patch_.overrunCount(),
                     patch_.overrunSkippedMsgs(),
-                    total_self_echo_.load(std::memory_order_relaxed));
+                    total_self_echo_.load(std::memory_order_relaxed),
+                    cur_res);
                 finalized_summaries_.push_back(sum);
                 finalized_run_cnt_.fetch_add(1, std::memory_order_release);
+                if (opt_.signal_run_done) {
+                    peer_reg_.mark_run_done();
+                }
 
                 if (opt_.verbose) {
                     std::cout << "[SUB pid=" << my_pid_ << " port=" << my_port_
@@ -933,6 +983,10 @@ private:
                 total_self_echo_.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            if (hdr.run_id == 0) {
+                return;
+            }
+
             const size_t body_len = len - sizeof(TestPacketHeader);
             const auto vmode = static_cast<VerifyMode>(hdr.verify_mode);
             const uint64_t expect_csum = calc_payload_checksum(
@@ -944,13 +998,18 @@ private:
 
             seen_publishers_.insert(hdr.sender_pid);
 
-            // 단일 Run 빠른 경로 캐시 (매 메시지 std::map 검색 제거)
             RunTracker* rt = (cached_run_ptr_ && cached_run_id_ == hdr.run_id)
                 ? cached_run_ptr_ : nullptr;
             if (!rt) {
                 rt              = &active_runs_[hdr.run_id];
                 cached_run_id_  = hdr.run_id;
                 cached_run_ptr_ = rt;
+                if (rt->start_cpu_us == 0) {
+                    const auto cur_res = get_self_resource_usage();
+                    rt->start_cpu_us    = cur_res.cpu_us;
+                    rt->overrun_ev_base = patch_.overrunCount();
+                    rt->overrun_sk_base = patch_.overrunSkippedMsgs();
+                }
             }
             if (rt->run_id == 0 && hdr.run_id != 0) rt->run_id = hdr.run_id;
             if (rt->msg_size == 0)       rt->msg_size       = hdr.msg_size;
@@ -960,7 +1019,6 @@ private:
             ++rt->received;
             if (bad) ++rt->corrupt;
 
-            // 단일 Pub 빠른 경로 (std::map 검색 0회)
             if (rt->last_pub_pid == 0 || rt->last_pub_pid == hdr.sender_pid) {
                 if (rt->last_pub_pid == hdr.sender_pid) {
                     if (hdr.seq <= rt->last_pub_seq) ++rt->dups;
@@ -980,7 +1038,20 @@ private:
             }
 
             if (now_ns >= hdr.send_ts_ns) {
-                rt->hist.record_ns(now_ns - hdr.send_ts_ns);
+                const uint64_t lat_ns = now_ns - hdr.send_ts_ns;
+                if (hdr.seq == 1 && rt->cold_wake_ns == 0) {
+                    rt->cold_wake_ns = lat_ns;
+                }
+                rt->hist.record_ns(lat_ns);
+                rt->win_hist.record_ns(lat_ns);
+                if ((rt->received & 63ULL) == 0) {
+                    rt->flush_1s_window_if_needed(now_ns, /*force=*/false);
+                }
+            }
+
+            if (opt_.stall_ms > 0 && !stall_injected_ && rt->received == opt_.stall_after) {
+                stall_injected_ = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(opt_.stall_ms));
             }
         }
     }
@@ -998,7 +1069,6 @@ private:
                 handle_packet(udp_buf.data(), static_cast<size_t>(n), false);
             }
         }
-        // 잔여 논블로킹 UDP 드레인
         for (int iter = 0; iter < 64; ++iter) {
 #ifdef _WIN32
             u_long avail = 0;
@@ -1033,7 +1103,6 @@ private:
             if (opt_.use_shm_ring || opt_.is_host) {
                 patch_.receiveOnce(filter, on_recv, on_ov, on_ref, on_poll);
             } else {
-                // 저빈도 / 유휴 UDP 전용 채널: SHM 링 접근 0회, 커널 수면 대기 (유휴 CPU 0%)
                 poll_udp_impl(opt_.idle_poll_ms, udp_buf);
             }
         }
@@ -1072,11 +1141,13 @@ private:
     std::atomic<uint64_t> total_self_echo_{0};
     std::atomic<uint32_t> finalized_run_cnt_{0};
 
-    // 수신 스레드 단독 소유 (무락 핫패스)
     std::set<uint32_t>             seen_publishers_;
     std::map<uint32_t, RunTracker> active_runs_;
-    uint32_t                       cached_run_id_  = 0;
-    RunTracker*                    cached_run_ptr_ = nullptr;
+    uint32_t                       cached_run_id_        = 0;
+    RunTracker*                    cached_run_ptr_       = nullptr;
+    uint64_t                       prev_run_end_cpu_us_  = 0;
+    bool                           has_prev_run_end_cpu_ = false;
+    bool                           stall_injected_       = false;
     std::vector<LatencySummary>    finalized_summaries_;
 };
 
@@ -1122,7 +1193,6 @@ void fill_data_packet(std::vector<uint8_t>& buf,
     std::memcpy(buf.data(), &hdr, sizeof(hdr));
 }
 
-// 고정밀 페이싱 (Windows 15ms 타이머 버스트 방지: >2ms일 때만 sleep, 그 이하는 yield)
 inline void pace_until_ns(uint64_t target_ns) noexcept {
     while (!g_sig_stop.load(std::memory_order_relaxed)) {
         const uint64_t now = steady_now_ns();
@@ -1151,34 +1221,47 @@ struct Config {
     std::string role       = "bench";
     int         domain_id  = 77;
     std::string topic      = "SensorPoseTopic";
-    std::string channel    = "shm"; // shm | udp
+    std::string channel    = "shm";
     VerifyMode  vmode      = VerifyMode::FAST64;
-    std::vector<uint32_t> sizes  = {128, 512, 1024, 1400, 1900};
-    std::vector<uint32_t> counts = {1000, 5000, 10000};
+    std::vector<uint32_t> sizes  = {1400};
+    std::vector<uint32_t> counts = {100,1000,3000,5000,7000,10000,15000,20000,25000,30000,40000,50000,60000};
+    std::vector<uint32_t> rates  = {100,1000,3000,5000,7000,10000,15000,20000,25000,30000,40000,50000,60000};
     uint32_t    size       = 1400;
     uint32_t    count      = 10000;
     uint32_t    rate       = 0;
     int         subs       = 10;
-    int         pubs       = 4;
-    // mixed 시험 옵션
+    int         pubs       = 1;
+    bool        pubs_explicit = false;
+    int         slow_subs  = 0;
+    uint32_t    stall_ms   = 0;
+    uint32_t    stall_after= 500;
     int         hf_pubs    = 2;
     int         hf_subs    = 16;
     int         lf_subs    = 4;
     int         idle_subs  = 4;
-    int         duration_s = 6;
-    int         interval_ms= 300;
-    int         warmup_ms  = 150;
-    int         expect_runs= 0;
-    int         sustained_seconds = 0;
-    int         burst_repeats = 0;
+    int         stage_sec       = 10;
+    int         warmup_sec      = 1;
+    int         rounds          = 1;
+    int         cycles          = 10;
+    int         rest_ms         = 1000;
+    uint32_t    strict_max_rate = 0;
+    uint32_t    strict_max_burst= 0;
+    int         duration_s      = 6;
+    int         interval_ms     = 300;
+    int         warmup_ms       = 120;
+    int         expect_runs     = 0;
+    int         expect_subs     = 0;
     uint32_t    coalesce_us        = 2000;
     size_t      coalesce_min_peers = 16;
     uint32_t    idle_poll_ms       = 500;
     uint32_t    bp_pct             = 80;
+    uint32_t    bp_soft_pct        = 25;
     bool        bp_enabled         = true;
     bool        mixed_sizes        = false;
     bool        via_async_queue    = false;
     bool        mark_ready         = false;
+    bool        signal_run_done    = false;
+    bool        suppress_run_ctrl  = false;
     bool        allow_overrun      = false;
     bool        quiet              = false;
     std::string stats_file;
@@ -1206,30 +1289,35 @@ std::string join_u32_csv(const std::vector<uint32_t>& v) {
 
 void print_usage(const char* prog) {
     std::cout
-        << "Usage: " << prog << " --role <host|agent|pub|sub|sup|pubsub|bench|mixed|chaos|idle> [options]\n"
+        << "Usage: " << prog << " --role <host|agent|pub|sub|sup|pubsub|bench|mixed|chaos|idle|sustained|burst-cycle> [options]\n"
         << "  --domain <id>              SHM domain id (default: 77)\n"
         << "  --topic <name>             Topic name (default: SensorPoseTopic)\n"
         << "  --channel <shm|udp>        Transport channel for pub/sub (default: shm)\n"
         << "  --verify-mode <fast64|fnv|none> Checksum mode (default: fast64)\n"
-        << "  --sizes <csv>              Sweep sizes in bytes (default: 128,512,1024,1400,1900)\n"
-        << "  --counts <csv>             Sweep counts (default: 1000,5000,10000)\n"
-        << "  --size <bytes>             Single/chaos message size (default: 1400)\n"
+        << "  --sizes <csv>              Sweep sizes in bytes (default: 1400)\n"
+        << "  --counts <csv>             Sweep/burst-cycle counts (default: 100..60000 13-stage)\n"
+        << "  --rates <csv>              Sustained rates msg/s (default: 100..60000 13-stage)\n"
+        << "  --size <bytes>             Single/chaos/sustained message size (default: 1400)\n"
         << "  --count <n>                Single pub message count (default: 10000)\n"
         << "  --rate <msg/s>             Target publish rate, 0=max burst (default: 0)\n"
-        << "  --sustained-seconds <n>   Bench: fixed rate for n seconds (one size)\n"
-        << "  --burst-repeats <n>       Bench: repeat --count at max rate, 1s payload gap\n"
-        << "  --subs <n>                 Sub count for bench/chaos/idle (default: 10)\n"
-        << "  --pubs <n>                 Initial pub count for chaos (default: 4)\n"
-        << "  --hf-pubs <n>              High-freq SHM pubs for mixed test (default: 2)\n"
-        << "  --hf-subs <n>              High-freq SHM subs for mixed test (default: 16)\n"
-        << "  --lf-subs <n>              Low-freq UDP subs for mixed test (default: 4)\n"
-        << "  --idle-subs <n>            Zero-traffic idle UDP subs for mixed test (default: 4)\n"
-        << "  --duration <sec>           Duration for continuous/mixed/chaos/idle (default: 6)\n"
+        << "  --subs <n>                 Sub count (default: 10)\n"
+        << "  --pubs <n>                 Pub count (bench default: 1, chaos default: 4)\n"
+        << "  --slow-subs <n>            Inject stall into last N subs for isolation test\n"
+        << "  --stall-ms <ms>            Stall duration for slow subs (default: 0)\n"
+        << "  --stall-after <n>          Trigger stall after N received msgs (default: 500)\n"
+        << "  --stage-sec <sec>          Duration per rate stage in sustained test (default: 10)\n"
+        << "  --warmup-sec <sec>         Warmup seconds before sustained sweep (default: 1)\n"
+        << "  --rounds <n>               Number of full sweep rounds in sustained test (default: 1)\n"
+        << "  --cycles <n>               Repeat cycles per count in burst-cycle test (default: 10)\n"
+        << "  --rest-ms <ms>             Idle rest duration between burst cycles (default: 1000)\n"
+        << "  --strict-max-rate <r>      Hard 0-loss gate ceiling for sustained (default: 0=all)\n"
+        << "  --strict-max-burst <n>     Hard 0-loss gate ceiling for burst-cycle (default: 0=all)\n"
         << "  --coalesce-us <us>         Doorbell coalescing window, 0=off (default: 2000)\n"
         << "  --coalesce-min-peers <n>   Min peers to activate coalescing (default: 16)\n"
-        << "  --no-backpressure          Disable topic-scoped bounded backpressure\n"
+        << "  --bp-pct <pct>             Hard backpressure HWM % (default: 80)\n"
+        << "  --bp-soft-pct <pct>        Soft backpressure pacing % (default: 25, 0=off)\n"
+        << "  --no-backpressure          Disable bounded backpressure\n"
         << "  --via-async-queue          Route publish through AsyncDispatchQueue\n"
-        << "  --allow-overrun            Do not fail bench on overruns (burst diagnostics)\n"
         << "  --stats-file <path>        Output machine-readable stats file\n"
         << "  --quiet                    Reduce per-process logs\n";
 }
@@ -1246,48 +1334,66 @@ Config parse_args(int argc, char* argv[]) {
             if (i + 1 >= argc) { print_usage(argv[0]); std::exit(1); }
             return argv[++i];
         };
-        if      (a == "--role")               c.role        = need();
-        else if (a == "--domain")             c.domain_id   = std::stoi(need());
-        else if (a == "--topic")              c.topic       = need();
-        else if (a == "--channel")            c.channel     = need();
+        if      (a == "--role")               c.role             = need();
+        else if (a == "--domain")             c.domain_id        = std::stoi(need());
+        else if (a == "--topic")              c.topic            = need();
+        else if (a == "--channel")            c.channel          = need();
         else if (a == "--verify-mode") {
             const std::string m = need();
             if      (m == "fnv")  c.vmode = VerifyMode::FNV;
             else if (m == "none") c.vmode = VerifyMode::NONE;
             else                  c.vmode = VerifyMode::FAST64;
         }
-        else if (a == "--sizes")             { c.sizes      = parse_csv_u32(need()); explicit_sizes = true; }
-        else if (a == "--counts")            { c.counts     = parse_csv_u32(need()); explicit_counts = true; }
-        else if (a == "--size")              { c.size       = static_cast<uint32_t>(std::stoul(need())); explicit_size = true; }
-        else if (a == "--count")             { c.count      = static_cast<uint32_t>(std::stoul(need())); explicit_count = true; }
-        else if (a == "--rate")               c.rate        = static_cast<uint32_t>(std::stoul(need()));
-        else if (a == "--subs")               c.subs        = std::stoi(need());
-        else if (a == "--pubs")               c.pubs        = std::stoi(need());
-        else if (a == "--hf-pubs")            c.hf_pubs     = std::stoi(need());
-        else if (a == "--hf-subs")            c.hf_subs     = std::stoi(need());
-        else if (a == "--lf-subs")            c.lf_subs     = std::stoi(need());
-        else if (a == "--idle-subs")          c.idle_subs   = std::stoi(need());
-        else if (a == "--duration")           c.duration_s  = std::stoi(need());
-        else if (a == "--interval-ms")        c.interval_ms = std::stoi(need());
-        else if (a == "--warmup-ms")          c.warmup_ms   = std::stoi(need());
-        else if (a == "--sustained-seconds") c.sustained_seconds = std::stoi(need());
-        else if (a == "--burst-repeats")     c.burst_repeats = std::stoi(need());
-        else if (a == "--expect-runs")        c.expect_runs = std::stoi(need());
-        else if (a == "--coalesce-us")        c.coalesce_us = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--sizes")             { c.sizes           = parse_csv_u32(need()); explicit_sizes = true; }
+        else if (a == "--counts")            { c.counts          = parse_csv_u32(need()); explicit_counts = true; }
+        else if (a == "--rates")             { c.rates           = parse_csv_u32(need()); }
+        else if (a == "--size")              { c.size            = static_cast<uint32_t>(std::stoul(need())); explicit_size = true; }
+        else if (a == "--count")             { c.count           = static_cast<uint32_t>(std::stoul(need())); explicit_count = true; }
+        else if (a == "--rate")               c.rate             = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--subs")               c.subs             = std::stoi(need());
+        else if (a == "--pubs")              { c.pubs            = std::stoi(need()); c.pubs_explicit = true; }
+        else if (a == "--slow-subs")          c.slow_subs        = std::stoi(need());
+        else if (a == "--stall-ms")           c.stall_ms         = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--stall-after")        c.stall_after      = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--hf-pubs")            c.hf_pubs          = std::stoi(need());
+        else if (a == "--hf-subs")            c.hf_subs          = std::stoi(need());
+        else if (a == "--lf-subs")            c.lf_subs          = std::stoi(need());
+        else if (a == "--idle-subs")          c.idle_subs        = std::stoi(need());
+        else if (a == "--sustained-seconds") { c.role = "sustained"; c.stage_sec = std::stoi(need()); c.warmup_sec = 0; c.rates.clear(); }
+        else if (a == "--burst-repeats")     { c.role = "burst-cycle"; c.cycles = std::stoi(need()); }
+        else if (a == "--stage-sec")          c.stage_sec        = std::stoi(need());
+        else if (a == "--warmup-sec")         c.warmup_sec       = std::stoi(need());
+        else if (a == "--rounds")             c.rounds           = std::stoi(need());
+        else if (a == "--cycles")             c.cycles           = std::stoi(need());
+        else if (a == "--rest-ms")            c.rest_ms          = std::stoi(need());
+        else if (a == "--strict-max-rate")    c.strict_max_rate  = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--strict-max-burst")   c.strict_max_burst = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--duration")           c.duration_s       = std::stoi(need());
+        else if (a == "--interval-ms")        c.interval_ms      = std::stoi(need());
+        else if (a == "--warmup-ms")          c.warmup_ms        = std::stoi(need());
+        else if (a == "--expect-runs")        c.expect_runs      = std::stoi(need());
+        else if (a == "--expect-subs")        c.expect_subs      = std::stoi(need());
+        else if (a == "--coalesce-us")        c.coalesce_us      = static_cast<uint32_t>(std::stoul(need()));
         else if (a == "--coalesce-min-peers") c.coalesce_min_peers = static_cast<size_t>(std::stoul(need()));
-        else if (a == "--idle-poll-ms")       c.idle_poll_ms= static_cast<uint32_t>(std::stoul(need()));
-        else if (a == "--bp-pct")             c.bp_pct      = static_cast<uint32_t>(std::stoul(need()));
-        else if (a == "--no-backpressure")    c.bp_enabled  = false;
-        else if (a == "--mixed-sizes")        c.mixed_sizes = true;
-        else if (a == "--via-async-queue")    c.via_async_queue = true;
-        else if (a == "--mark-ready")         c.mark_ready  = true;
-        else if (a == "--allow-overrun")      c.allow_overrun = true;
-        else if (a == "--quiet")              c.quiet       = true;
-        else if (a == "--stats-file")         c.stats_file  = need();
+        else if (a == "--idle-poll-ms")       c.idle_poll_ms     = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--bp-pct")             c.bp_pct           = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--bp-soft-pct")        c.bp_soft_pct      = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--no-backpressure")    c.bp_enabled       = false;
+        else if (a == "--mixed-sizes")        c.mixed_sizes      = true;
+        else if (a == "--via-async-queue")    c.via_async_queue  = true;
+        else if (a == "--mark-ready")         c.mark_ready       = true;
+        else if (a == "--signal-run-done")    c.signal_run_done  = true;
+        else if (a == "--suppress-run-ctrl")  c.suppress_run_ctrl= true;
+        else if (a == "--allow-overrun")      c.allow_overrun    = true;
+        else if (a == "--quiet")              c.quiet            = true;
+        else if (a == "--stats-file")         c.stats_file       = need();
         else if (a == "--help" || a == "-h") { print_usage(argv[0]); std::exit(0); }
     }
+    if (c.role == "sustained" && c.rates.empty() && c.rate > 0) c.rates = {c.rate};
     if (c.role == "sup")  c.role = "sub";
     if (c.role == "host") c.role = "agent";
+    if (c.role == "chaos" && !c.pubs_explicit) c.pubs = 4;
+    if (c.role == "bench" && !explicit_counts && !explicit_count) c.counts = {10000};
     if (explicit_size && !explicit_sizes)   c.sizes  = {c.size};
     if (explicit_count && !explicit_counts) c.counts = {c.count};
     return c;
@@ -1295,35 +1401,43 @@ Config parse_args(int argc, char* argv[]) {
 
 NodeOptions make_node_options(const Config& cfg, bool is_host) {
     NodeOptions o;
-    o.domain_id          = cfg.domain_id;
-    o.topic_name         = cfg.topic;
-    o.is_host            = is_host;
-    o.use_shm_ring       = (cfg.channel != "udp");
-    o.verbose            = !cfg.quiet;
-    o.mark_ready_as_sub  = cfg.mark_ready;
-    o.coalesce_us        = cfg.coalesce_us;
-    o.coalesce_min_peers = cfg.coalesce_min_peers;
-    o.idle_poll_ms       = cfg.idle_poll_ms;
-    o.bp_cfg.enabled     = cfg.bp_enabled;
+    o.domain_id                 = cfg.domain_id;
+    o.topic_name                = cfg.topic;
+    o.is_host                   = is_host;
+    o.use_shm_ring              = (cfg.channel != "udp");
+    o.verbose                   = !cfg.quiet;
+    o.mark_ready_as_sub         = cfg.mark_ready;
+    o.signal_run_done           = cfg.signal_run_done;
+    o.coalesce_us               = cfg.coalesce_us;
+    o.coalesce_min_peers        = cfg.coalesce_min_peers;
+    o.idle_poll_ms              = cfg.idle_poll_ms;
+    o.stall_ms                  = cfg.stall_ms;
+    o.stall_after               = cfg.stall_after;
+    o.bp_cfg.enabled            = cfg.bp_enabled;
+    o.bp_cfg.soft_watermark_pct = cfg.bp_soft_pct;
     o.bp_cfg.high_watermark_pct = cfg.bp_pct;
     return o;
 }
 
 // ============================================================================
-// 통계 파일 직렬화 / 역직렬화 (히스토그램 + Pub API + CPU/RSS 포함)
+// 통계 파일 직렬화 / 역직렬화
 // ============================================================================
 struct PubRunRecord {
-    uint32_t run_id       = 0;
-    uint32_t msg_size     = 0;
-    uint32_t count        = 0;
-    uint64_t t0_ns        = 0;
-    uint64_t t1_ns        = 0;
-    uint64_t doorbells    = 0;
-    uint64_t bp_waits     = 0;
-    uint64_t max_occ      = 0;
-    double   api_avg_us   = 0.0;
-    double   api_p99_us   = 0.0;
-    std::vector<uint32_t> second_bins; // completed publishes; last bin is late
+    uint32_t run_id        = 0;
+    uint32_t stage_id      = 0;
+    uint32_t target_rate   = 0;
+    uint32_t msg_size      = 0;
+    uint32_t count         = 0;
+    uint64_t t0_ns         = 0;
+    uint64_t t1_ns         = 0;
+    uint64_t all_sub_ns    = 0;
+    uint64_t doorbells     = 0;
+    uint64_t bp_waits      = 0;
+    uint64_t max_occ       = 0;
+    uint64_t run_cpu_us    = 0;
+    double   api_avg_us    = 0.0;
+    double   api_p99_us    = 0.0;
+    std::vector<uint32_t> second_bins;
 };
 
 void write_stats_file(const std::string& path,
@@ -1353,11 +1467,13 @@ void write_stats_file(const std::string& path,
         << " PSS_KB " << res.pss_kb << "\n";
 
     for (const auto& pr : pub_runs) {
-        ofs << "PUBRUN " << pr.run_id << " " << pr.msg_size << " " << pr.count << " "
-            << pr.t0_ns << " " << pr.t1_ns << " " << pr.doorbells << " "
-            << pr.bp_waits << " " << pr.max_occ << " "
+        ofs << "PUBRUN " << pr.run_id << " " << pr.stage_id << " " << pr.target_rate << " "
+            << pr.msg_size << " " << pr.count << " "
+            << pr.t0_ns << " " << pr.t1_ns << " " << pr.all_sub_ns << " "
+            << pr.doorbells << " " << pr.bp_waits << " " << pr.max_occ << " "
+            << pr.run_cpu_us << " "
             << std::fixed << std::setprecision(3) << pr.api_avg_us << " " << pr.api_p99_us;
-        for (auto n : pr.second_bins) ofs << " " << n;
+        for (auto bin : pr.second_bins) ofs << " " << bin;
         ofs << "\n";
     }
 
@@ -1367,7 +1483,10 @@ void write_stats_file(const std::string& path,
             << s.corrupt_count << " " << s.self_echo_count << " "
             << s.overrun_events << " " << s.overrun_skipped << " "
             << s.first_recv_ns << " " << s.last_recv_ns << " "
-            << std::fixed << std::setprecision(3) << s.throughput_mps << "\n";
+            << s.cold_wake_ns << " " << s.run_cpu_us << " " << s.rest_cpu_us << " "
+            << s.pss_kb << " "
+            << std::fixed << std::setprecision(3)
+            << s.p99_1s_min_us << " " << s.p99_1s_max_us << " " << s.throughput_mps << "\n";
         ofs << "HIST " << s.run_id << " ";
         s.hist.write_compact(ofs);
         ofs << "\n";
@@ -1406,8 +1525,10 @@ ParsedStats load_stats_file(const std::string& path) {
                 >> k >> ps.cpu_us >> k >> ps.rss_kb >> k >> ps.pss_kb;
         } else if (tag == "PUBRUN") {
             PubRunRecord pr;
-            iss >> pr.run_id >> pr.msg_size >> pr.count >> pr.t0_ns >> pr.t1_ns
-                >> pr.doorbells >> pr.bp_waits >> pr.max_occ >> pr.api_avg_us >> pr.api_p99_us;
+            iss >> pr.run_id >> pr.stage_id >> pr.target_rate >> pr.msg_size >> pr.count
+                >> pr.t0_ns >> pr.t1_ns >> pr.all_sub_ns
+                >> pr.doorbells >> pr.bp_waits >> pr.max_occ >> pr.run_cpu_us
+                >> pr.api_avg_us >> pr.api_p99_us;
             uint32_t bin = 0;
             while (iss >> bin) pr.second_bins.push_back(bin);
             ps.pub_runs.push_back(pr);
@@ -1416,7 +1537,8 @@ ParsedStats load_stats_file(const std::string& path) {
             iss >> s.run_id >> s.msg_size >> s.expected_count >> s.received_count
                 >> s.loss_count >> s.dup_count >> s.corrupt_count >> s.self_echo_count
                 >> s.overrun_events >> s.overrun_skipped >> s.first_recv_ns >> s.last_recv_ns
-                >> s.throughput_mps;
+                >> s.cold_wake_ns >> s.run_cpu_us >> s.rest_cpu_us >> s.pss_kb
+                >> s.p99_1s_min_us >> s.p99_1s_max_us >> s.throughput_mps;
             run_idx[s.run_id] = ps.runs.size();
             ps.runs.push_back(s);
         } else if (tag == "HIST") {
@@ -1437,13 +1559,14 @@ ParsedStats load_stats_file(const std::string& path) {
 struct ChildProc {
     std::string role;
     std::string stats_file;
-    bool        alive = false;
+    bool        alive       = false;
     bool        killed_hard = false;
+    bool        is_slow     = false;
 #ifdef _WIN32
-    HANDLE      hProcess = nullptr;
-    DWORD       pid      = 0;
+    HANDLE      hProcess    = nullptr;
+    DWORD       pid         = 0;
 #else
-    pid_t       pid      = -1;
+    pid_t       pid         = -1;
 #endif
 };
 
@@ -1516,7 +1639,6 @@ bool wait_child(ChildProc& cp, uint32_t timeout_ms) {
     return true;
 }
 
-// 다수 자식 프로세스 병렬 대기 (100개 프로세스 직렬 대기 프리징 완전 제거)
 void wait_children_parallel(std::vector<ChildProc>& procs, uint32_t total_timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(total_timeout_ms);
     while (true) {
@@ -1541,22 +1663,16 @@ void kill_child_hard(ChildProc& cp) {
 #endif
 }
 
-// 단일 자식 정상 종료 (Linux: SIGTERM, Windows: UDP STOP_NODE + 대기 후 폴백)
 void stop_child_graceful(ChildProc& cp, uint32_t wait_ms = 2000) {
     if (!cp.alive) return;
 #ifdef _WIN32
-    if (!wait_child(cp, wait_ms)) {
-        kill_child_hard(cp);
-    }
+    if (!wait_child(cp, wait_ms)) kill_child_hard(cp);
 #else
     ::kill(cp.pid, SIGTERM);
-    if (!wait_child(cp, wait_ms)) {
-        kill_child_hard(cp);
-    }
+    if (!wait_child(cp, wait_ms)) kill_child_hard(cp);
 #endif
 }
 
-// 도메인 전체 자식 정상 종료: SHM stop_all_flag + 전 포트 STOP_NODE UDP + 병렬 대기 (Win/Linux 고속 종료)
 void signal_domain_stop_and_wait(int domain_id,
                                  std::vector<ChildProc>& procs,
                                  ChildProc* host_proc,
@@ -1591,7 +1707,7 @@ void signal_domain_stop_and_wait(int domain_id,
     if (host_proc && host_proc->alive) kill_child_hard(*host_proc);
 }
 
-bool wait_for_ready_subs_barrier(int domain_id, uint32_t expected_subs, uint32_t timeout_ms = 15000) {
+bool wait_for_ready_subs_barrier(int domain_id, uint32_t expected_subs, uint32_t timeout_ms = 20000) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     PeerRegistry reg;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -1609,8 +1725,30 @@ bool wait_for_ready_subs_barrier(int domain_id, uint32_t expected_subs, uint32_t
     return false;
 }
 
+uint64_t wait_for_run_done_barrier(TestIpcNode& node,
+                                   uint64_t target_done,
+                                   const TestPacketHeader& run_end_ctrl,
+                                   uint32_t timeout_ms = 10000) {
+    const uint64_t start_ns    = steady_now_ns();
+    const uint64_t deadline_ns = start_ns + static_cast<uint64_t>(timeout_ms) * 1000000ULL;
+    bool backup_sent = false;
+    while (!g_sig_stop.load(std::memory_order_relaxed) && !node.is_stop_signaled()) {
+        if (node.current_run_done_count() >= target_done) {
+            return steady_now_ns();
+        }
+        const uint64_t now = steady_now_ns();
+        if (!backup_sent && (now - start_ns) >= 350000000ULL) {
+            backup_sent = true;
+            node.publish_packet(&run_end_ctrl, sizeof(run_end_ctrl), /*is_control=*/true);
+        }
+        if (now >= deadline_ns) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return steady_now_ns();
+}
+
 // ============================================================================
-// 개별 역할 실행기: host / sub / pub / pubsub
+// 개별 역할 실행기: host / sub / pub / pub-sustained / pub-burst-cycle
 // ============================================================================
 int run_host(const Config& cfg) {
     TestIpcNode node(make_node_options(cfg, /*is_host=*/true));
@@ -1739,7 +1877,6 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
         }
     } else {
         uint32_t run_id = 1;
-        uint64_t previous_end_ns = 0;
         for (uint32_t sz : cfg.sizes) {
             for (uint32_t cnt : cfg.counts) {
                 if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
@@ -1751,71 +1888,68 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
                 ctrl.sender_pid     = node.pid();
                 ctrl.sender_port    = node.port();
                 ctrl.msg_size       = sz;
-                ctrl.expected_count = cnt;
+                ctrl.expected_count = cnt * static_cast<uint32_t>(std::max(1, cfg.pubs));
                 ctrl.topic_hash     = node.topic_hash();
-                node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/true);
+                if (!cfg.suppress_run_ctrl) {
+                    node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/true);
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
                 const uint64_t db_before   = node.doorbell_count();
                 const uint64_t bp_before   = node.backpressure_waits();
                 const uint64_t done_before = async_q ? async_q->GetCompletedCount() : 0;
+                const uint64_t cpu_before  = get_self_resource_usage().cpu_us;
                 LatencyHistogram api_hist;
 
-                if (cfg.burst_repeats > 0 && previous_end_ns > 0) {
-                    pace_until_ns(previous_end_ns + 1000000000ULL);
-                }
                 const uint64_t t0_ns       = steady_now_ns();
-                std::vector<uint32_t> bins;
-                if (cfg.sustained_seconds > 0) bins.resize(static_cast<size_t>(cfg.sustained_seconds) + 1);
                 const uint64_t interval_ns = (cfg.rate > 0) ? (1000000000ULL / cfg.rate) : 0;
                 uint64_t next_ns = t0_ns;
 
                 for (uint32_t seq = 1; seq <= cnt; ++seq) {
                     fill_data_packet(pkt, run_id, node.pid(), node.port(),
-                                     node.topic_hash(), seq, sz, cnt, cfg.vmode);
+                                     node.topic_hash(), seq, sz,
+                                     ctrl.expected_count, cfg.vmode);
                     send_one(pkt, &api_hist);
-                    if (!bins.empty()) {
-                        const auto bin = std::min<uint64_t>((steady_now_ns() - t0_ns) / 1000000000ULL, bins.size() - 1);
-                        ++bins[static_cast<size_t>(bin)];
-                    }
                     if (interval_ns > 0) {
-                        next_ns = cfg.sustained_seconds > 0
-                            ? t0_ns + static_cast<uint64_t>(seq) * 1000000000ULL / cfg.rate
-                            : next_ns + interval_ns;
+                        next_ns += interval_ns;
                         pace_until_ns(next_ns);
                     }
                 }
                 if (async_q) {
-                    // [Hang Bug #2 수정] peers.empty()와 무관하게 AsyncDispatchQueue 완료 카운트 대기
                     while (async_q->GetCompletedCount() < done_before + cnt &&
                            !g_sig_stop.load(std::memory_order_relaxed) &&
                            !node.is_stop_signaled()) {
                         std::this_thread::yield();
                     }
                 }
-                const uint64_t t1_ns = steady_now_ns();
+                const uint64_t t1_ns     = steady_now_ns();
+                const uint64_t cpu_after = get_self_resource_usage().cpu_us;
 
-                previous_end_ns = t1_ns;
                 PubRunRecord pr;
-                pr.second_bins = std::move(bins);
-                pr.run_id     = run_id;
-                pr.msg_size   = sz;
-                pr.count      = cnt;
-                pr.t0_ns      = t0_ns;
-                pr.t1_ns      = t1_ns;
-                pr.doorbells  = node.doorbell_count() - db_before;
-                pr.bp_waits   = node.backpressure_waits() - bp_before;
-                pr.max_occ    = node.max_ring_occupancy();
-                pr.api_avg_us = api_hist.avg_us();
-                pr.api_p99_us = api_hist.percentile_us(0.99);
+                pr.run_id      = run_id;
+                pr.stage_id    = run_id;
+                pr.target_rate = cfg.rate;
+                pr.msg_size    = sz;
+                pr.count       = cnt;
+                pr.t0_ns       = t0_ns;
+                pr.t1_ns       = t1_ns;
+                pr.doorbells   = node.doorbell_count() - db_before;
+                pr.bp_waits    = node.backpressure_waits() - bp_before;
+                pr.max_occ     = node.max_ring_occupancy();
+                pr.run_cpu_us  = (cpu_after >= cpu_before) ? (cpu_after - cpu_before) : 0;
+                pr.api_avg_us  = api_hist.avg_us();
+                pr.api_p99_us  = api_hist.percentile_us(0.99);
                 pub_runs.push_back(pr);
 
-                // FIFO 순서 보장을 위해 RUN_END를 데이터 채널 인밴드로 1회 발행
-                ctrl.msg_type = static_cast<uint32_t>(TestMsgType::RUN_END);
-                node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/false);
-                // 오버런/유실 구독자용 지연 UDP 백업 알림
-                std::this_thread::sleep_for(std::chrono::milliseconds(220));
-                node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/true);
+                if (!cfg.suppress_run_ctrl) {
+                    if (cfg.pubs > 1) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    }
+                    ctrl.msg_type = static_cast<uint32_t>(TestMsgType::RUN_END);
+                    node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+                    node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/true);
+                }
 
                 if (!cfg.quiet) {
                     const double sec = std::max(1e-9, static_cast<double>(t1_ns - t0_ns) / 1e9);
@@ -1841,8 +1975,275 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
     return 0;
 }
 
+int run_pub_sustained_worker(const Config& cfg) {
+    TestIpcNode node(make_node_options(cfg, /*is_host=*/false));
+    if (!node.start()) return 1;
+
+    std::unique_ptr<AsyncDispatchQueue> async_q;
+    if (cfg.via_async_queue) {
+        auto save_fn = [](const AsyncDispatchQueue::Sample&) noexcept { return true; };
+        auto send_fn = [&node](const AsyncDispatchQueue::Sample& s) {
+            return node.publish_packet(s.data(), s.length, s.critical);
+        };
+        async_q = std::make_unique<AsyncDispatchQueue>(save_fn, send_fn, 4096);
+    }
+
+    node.refresh_peers_from_shm();
+    std::vector<uint8_t> pkt;
+    auto send_one = [&](const std::vector<uint8_t>& p, LatencyHistogram* api_hist) {
+        const uint64_t a0 = steady_now_ns();
+        if (async_q) {
+            while (!async_q->Enqueue(cfg.topic, p.data(), p.size(), false)) {
+                if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
+                std::this_thread::yield();
+            }
+        } else {
+            while (!node.publish_packet(p.data(), p.size(), false)) {
+                if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
+                std::this_thread::yield();
+            }
+        }
+        if (api_hist) api_hist->record_ns(steady_now_ns() - a0);
+    };
+
+    if (cfg.warmup_sec > 0) {
+        const uint64_t w_end = steady_now_ns() + static_cast<uint64_t>(cfg.warmup_sec) * 1000000000ULL;
+        uint64_t seq = 1;
+        uint64_t next_ns = steady_now_ns();
+        while (steady_now_ns() < w_end && !g_sig_stop.load(std::memory_order_relaxed)) {
+            fill_data_packet(pkt, /*run_id=*/0, node.pid(), node.port(),
+                             node.topic_hash(), seq++, cfg.size, 0, cfg.vmode);
+            send_one(pkt, nullptr);
+            next_ns += 500000ULL;
+            pace_until_ns(next_ns);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+
+    const auto res_start = get_self_resource_usage();
+    std::vector<PubRunRecord> pub_runs;
+    uint32_t run_id = 1;
+
+    for (int rd = 0; rd < cfg.rounds; ++rd) {
+        for (size_t sidx = 0; sidx < cfg.rates.size(); ++sidx) {
+            if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
+            const uint32_t target_rate = cfg.rates[sidx];
+            const uint64_t stage_ns    = static_cast<uint64_t>(std::max(1, cfg.stage_sec)) * 1000000000ULL;
+
+            TestPacketHeader ctrl{};
+            ctrl.magic          = TEST_PKT_MAGIC;
+            ctrl.msg_type       = static_cast<uint32_t>(TestMsgType::RUN_START);
+            ctrl.run_id         = run_id;
+            ctrl.sender_pid     = node.pid();
+            ctrl.sender_port    = node.port();
+            ctrl.msg_size       = cfg.size;
+            ctrl.expected_count = 0;
+            ctrl.topic_hash     = node.topic_hash();
+            node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+            const uint64_t db_before    = node.doorbell_count();
+            const uint64_t bp_before    = node.backpressure_waits();
+            const uint64_t done_before  = async_q ? async_q->GetCompletedCount() : 0;
+            const uint64_t rdone_before = node.current_run_done_count();
+            const uint64_t cpu_before   = get_self_resource_usage().cpu_us;
+            LatencyHistogram api_hist;
+
+            const uint64_t t0_ns = steady_now_ns();
+            const uint64_t t_end = t0_ns + stage_ns;
+            uint64_t sent = 0;
+            std::vector<uint32_t> bins(static_cast<size_t>(cfg.stage_sec) + 1, 0);
+            const uint64_t target_count = static_cast<uint64_t>(target_rate) * static_cast<uint64_t>(cfg.stage_sec);
+
+            while (!g_sig_stop.load(std::memory_order_relaxed) && !node.is_stop_signaled()) {
+                const uint64_t now = steady_now_ns();
+                if (now >= t_end || sent >= target_count) break;
+                ++sent;
+                fill_data_packet(pkt, run_id, node.pid(), node.port(),
+                                 node.topic_hash(), sent, cfg.size, 0, cfg.vmode);
+                send_one(pkt, &api_hist);
+                const auto bin = std::min<uint64_t>((steady_now_ns() - t0_ns) / 1000000000ULL, bins.size() - 1);
+                ++bins[static_cast<size_t>(bin)];
+
+                if (target_rate > 0) {
+                    const uint64_t target_ns = t0_ns +
+                        sent * 1000000000ULL / target_rate;
+                    if (target_ns < t_end) {
+                        pace_until_ns(target_ns);
+                    } else {
+                        pace_until_ns(t_end);
+                        break;
+                    }
+                }
+            }
+            if (async_q) {
+                while (async_q->GetCompletedCount() < done_before + sent &&
+                       !g_sig_stop.load(std::memory_order_relaxed) &&
+                       !node.is_stop_signaled()) {
+                    std::this_thread::yield();
+                }
+            }
+            const uint64_t t1_ns = steady_now_ns();
+
+            ctrl.msg_type       = static_cast<uint32_t>(TestMsgType::RUN_END);
+            ctrl.expected_count = static_cast<uint32_t>(sent);
+            node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/false);
+
+            const uint64_t all_sub_ns = wait_for_run_done_barrier(
+                node, rdone_before + static_cast<uint64_t>(std::max(1, cfg.expect_subs)),
+                ctrl, 10000);
+            const uint64_t cpu_after = get_self_resource_usage().cpu_us;
+
+            PubRunRecord pr;
+            pr.run_id      = run_id;
+            pr.stage_id    = static_cast<uint32_t>(sidx);
+            pr.target_rate = target_rate;
+            pr.second_bins = std::move(bins);
+            pr.msg_size    = cfg.size;
+            pr.count       = static_cast<uint32_t>(sent);
+            pr.t0_ns       = t0_ns;
+            pr.t1_ns       = t1_ns;
+            pr.all_sub_ns  = all_sub_ns;
+            pr.doorbells   = node.doorbell_count() - db_before;
+            pr.bp_waits    = node.backpressure_waits() - bp_before;
+            pr.max_occ     = node.max_ring_occupancy();
+            pr.run_cpu_us  = (cpu_after >= cpu_before) ? (cpu_after - cpu_before) : 0;
+            pr.api_avg_us  = api_hist.avg_us();
+            pr.api_p99_us  = api_hist.percentile_us(0.99);
+            pub_runs.push_back(pr);
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            ++run_id;
+        }
+    }
+
+    if (async_q) async_q->Stop();
+    auto res = get_self_resource_usage();
+    res.cpu_us = (res.cpu_us >= res_start.cpu_us) ? (res.cpu_us - res_start.cpu_us) : 0;
+    node.stop();
+    write_stats_file(cfg.stats_file, "pub_sustained", node, {}, pub_runs, res);
+    return 0;
+}
+
+int run_pub_burst_cycle_worker(const Config& cfg) {
+    TestIpcNode node(make_node_options(cfg, /*is_host=*/false));
+    if (!node.start()) return 1;
+
+    std::unique_ptr<AsyncDispatchQueue> async_q;
+    if (cfg.via_async_queue) {
+        auto save_fn = [](const AsyncDispatchQueue::Sample&) noexcept { return true; };
+        auto send_fn = [&node](const AsyncDispatchQueue::Sample& s) {
+            return node.publish_packet(s.data(), s.length, s.critical);
+        };
+        async_q = std::make_unique<AsyncDispatchQueue>(save_fn, send_fn, 4096);
+    }
+
+    node.refresh_peers_from_shm();
+    std::vector<uint8_t> pkt;
+    auto send_one = [&](const std::vector<uint8_t>& p, LatencyHistogram* api_hist) {
+        const uint64_t a0 = steady_now_ns();
+        if (async_q) {
+            while (!async_q->Enqueue(cfg.topic, p.data(), p.size(), false)) {
+                if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
+                std::this_thread::yield();
+            }
+        } else {
+            while (!node.publish_packet(p.data(), p.size(), false)) {
+                if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
+                std::this_thread::yield();
+            }
+        }
+        if (api_hist) api_hist->record_ns(steady_now_ns() - a0);
+    };
+
+    const auto res_start = get_self_resource_usage();
+    std::vector<PubRunRecord> pub_runs;
+    uint32_t run_id = 1;
+
+    for (size_t cidx = 0; cidx < cfg.counts.size(); ++cidx) {
+        const uint32_t burst_cnt = cfg.counts[cidx];
+        for (int cyc = 0; cyc < cfg.cycles; ++cyc) {
+            if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
+
+            if (run_id > 1 && cfg.rest_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(cfg.rest_ms));
+            } else if (run_id == 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+
+            TestPacketHeader ctrl{};
+            ctrl.magic          = TEST_PKT_MAGIC;
+            ctrl.msg_type       = static_cast<uint32_t>(TestMsgType::RUN_START);
+            ctrl.run_id         = run_id;
+            ctrl.sender_pid     = node.pid();
+            ctrl.sender_port    = node.port();
+            ctrl.msg_size       = cfg.size;
+            ctrl.expected_count = burst_cnt;
+            ctrl.topic_hash     = node.topic_hash();
+            node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+            const uint64_t db_before    = node.doorbell_count();
+            const uint64_t bp_before    = node.backpressure_waits();
+            const uint64_t done_before  = async_q ? async_q->GetCompletedCount() : 0;
+            const uint64_t rdone_before = node.current_run_done_count();
+            const uint64_t cpu_before   = get_self_resource_usage().cpu_us;
+            LatencyHistogram api_hist;
+
+            const uint64_t t0_ns = steady_now_ns();
+            for (uint32_t seq = 1; seq <= burst_cnt; ++seq) {
+                fill_data_packet(pkt, run_id, node.pid(), node.port(),
+                                 node.topic_hash(), seq, cfg.size, burst_cnt, cfg.vmode);
+                send_one(pkt, &api_hist);
+            }
+            if (async_q) {
+                while (async_q->GetCompletedCount() < done_before + burst_cnt &&
+                       !g_sig_stop.load(std::memory_order_relaxed) &&
+                       !node.is_stop_signaled()) {
+                    std::this_thread::yield();
+                }
+            }
+            const uint64_t t1_ns = steady_now_ns();
+
+            ctrl.msg_type = static_cast<uint32_t>(TestMsgType::RUN_END);
+            node.publish_packet(&ctrl, sizeof(ctrl), /*is_control=*/false);
+
+            const uint64_t all_sub_ns = wait_for_run_done_barrier(
+                node, rdone_before + static_cast<uint64_t>(std::max(1, cfg.expect_subs)),
+                ctrl, 15000);
+            const uint64_t cpu_after = get_self_resource_usage().cpu_us;
+
+            PubRunRecord pr;
+            pr.run_id      = run_id;
+            pr.stage_id    = static_cast<uint32_t>(cidx);
+            pr.target_rate = 0;
+            pr.msg_size    = cfg.size;
+            pr.count       = burst_cnt;
+            pr.t0_ns       = t0_ns;
+            pr.t1_ns       = t1_ns;
+            pr.all_sub_ns  = all_sub_ns;
+            pr.doorbells   = node.doorbell_count() - db_before;
+            pr.bp_waits    = node.backpressure_waits() - bp_before;
+            pr.max_occ     = node.max_ring_occupancy();
+            pr.run_cpu_us  = (cpu_after >= cpu_before) ? (cpu_after - cpu_before) : 0;
+            pr.api_avg_us  = api_hist.avg_us();
+            pr.api_p99_us  = api_hist.percentile_us(0.99);
+            pub_runs.push_back(pr);
+
+            ++run_id;
+        }
+    }
+
+    if (async_q) async_q->Stop();
+    auto res = get_self_resource_usage();
+    res.cpu_us = (res.cpu_us >= res_start.cpu_us) ? (res.cpu_us - res_start.cpu_us) : 0;
+    node.stop();
+    write_stats_file(cfg.stats_file, "pub_burst_cycle", node, {}, pub_runs, res);
+    return 0;
+}
+
 // ============================================================================
-// [시험 1] 1 Pub + N Sub 크기·개수별 레이턴시/처리량/CPU/점유율 검증 (--role bench)
+// [시험 1] bench: 1~M Pub + N Sub
 // ============================================================================
 int run_bench_suite(const Config& cfg) {
     ShmMapping::unlink_posix_if_needed(cfg.domain_id);
@@ -1852,30 +2253,32 @@ int run_bench_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_bench_tmp_";
 #else
-        (std::getenv("TMPDIR") && *std::getenv("TMPDIR")
-            ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_bench_tmp_";
+        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_bench_tmp_";
 #endif
     const std::string dom_s   = std::to_string(cfg.domain_id);
     const std::string sizes_s = join_u32_csv(cfg.sizes);
     const std::string cnts_s  = join_u32_csv(cfg.counts);
     const std::string vmode_s = (cfg.vmode == VerifyMode::FNV) ? "fnv"
                               : (cfg.vmode == VerifyMode::NONE) ? "none" : "fast64";
+    const int num_pubs        = std::max(1, cfg.pubs);
+    const int num_slow        = std::min(std::max(0, cfg.slow_subs), cfg.subs);
+    const int num_healthy     = cfg.subs - num_slow;
 
     std::cout << "==========================================================================================================\n"
-              << " [TEST 1] 1-Pub -> " << cfg.subs << "-Sub Multi-Process Latency & Throughput Matrix\n"
+              << " [TEST 1] " << num_pubs << "-Pub -> " << cfg.subs << "-Sub Multi-Process Matrix"
+              << (num_slow > 0 ? (" (SlowSubs=" + std::to_string(num_slow) + ", Stall=" + std::to_string(cfg.stall_ms) + "ms)") : "") << "\n"
               << "  Domain  : " << cfg.domain_id << " | Channel: " << cfg.channel
               << " | Verify: " << vmode_s
-              << " | Rate: " << (cfg.rate ? (std::to_string(cfg.rate) + " msg/s") : "MAX BURST")
+              << " | Rate: " << (cfg.rate ? (std::to_string(cfg.rate) + " msg/s/pub") : "MAX BURST")
               << (cfg.via_async_queue ? " | AsyncDispatchQueue" : " | Direct")
               << " | Coalesce: " << cfg.coalesce_us << "us(>=" << cfg.coalesce_min_peers << ")"
-              << " | BP: " << (cfg.bp_enabled ? (std::to_string(cfg.bp_pct) + "%") : "OFF") << "\n"
-              << "  Sizes   : " << sizes_s << " bytes | Counts: " << cnts_s << " msgs\n"
+              << " | BP: " << (cfg.bp_enabled ? ("Soft " + std::to_string(cfg.bp_soft_pct) + "% / Hard " + std::to_string(cfg.bp_pct) + "%") : "OFF") << "\n"
+              << "  Sizes   : " << sizes_s << " bytes | Counts: " << cnts_s << " msgs/pub\n"
               << "==========================================================================================================\n"
               << std::flush;
 
     const uint64_t wall_t0 = steady_now_ns();
 
-    // 1) Host 최우선 실행
     std::string host_sf = base_tmp + dom_s + "_host.txt";
     std::remove(host_sf.c_str());
     ChildProc host = spawn_self(cfg.exe_path,
@@ -1885,98 +2288,105 @@ int run_bench_suite(const Config& cfg) {
         "host", host_sf);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    // 2) N개 Sub 기동 + Attach Barrier 대기 (고정 300ms 대기 제거 -> 100 Sub 누락·행 차단)
     std::vector<ChildProc> subs;
-    subs.reserve(cfg.subs);
+    subs.reserve(static_cast<size_t>(cfg.subs));
     const std::string expect_runs_s = std::to_string(cfg.sizes.size() * cfg.counts.size());
     for (int i = 0; i < cfg.subs; ++i) {
         std::string sf = base_tmp + dom_s + "_sub_" + std::to_string(i) + ".txt";
         std::remove(sf.c_str());
-        subs.push_back(spawn_self(cfg.exe_path,
-            {"--role", "sub", "--domain", dom_s, "--topic", cfg.topic,
-             "--channel", cfg.channel, "--verify-mode", vmode_s,
-             "--idle-poll-ms", std::to_string(cfg.idle_poll_ms),
-             "--expect-runs", expect_runs_s, "--mark-ready",
-             "--duration", "180", "--quiet", "--stats-file", sf},
-            "sub", sf));
+        const bool is_slow = (i >= num_healthy);
+        std::vector<std::string> sargs = {
+            "--role", "sub", "--domain", dom_s, "--topic", cfg.topic,
+            "--channel", cfg.channel, "--verify-mode", vmode_s,
+            "--idle-poll-ms", std::to_string(cfg.idle_poll_ms),
+            "--expect-runs", expect_runs_s, "--mark-ready",
+            "--duration", "180", "--quiet", "--stats-file", sf
+        };
+        if (is_slow && cfg.stall_ms > 0) {
+            sargs.push_back("--stall-ms");    sargs.push_back(std::to_string(cfg.stall_ms));
+            sargs.push_back("--stall-after"); sargs.push_back(std::to_string(cfg.stall_after));
+        }
+        ChildProc cp = spawn_self(cfg.exe_path, sargs, "sub", sf);
+        cp.is_slow = is_slow;
+        subs.push_back(cp);
     }
 
     if (!wait_for_ready_subs_barrier(cfg.domain_id, static_cast<uint32_t>(cfg.subs), 20000)) {
         std::cerr << "[BENCH] Warning: Not all subs reached ready barrier in time!\n";
     }
 
-    // 3) 1개 Pub 실행 및 완료 대기
-    std::string pub_sf = base_tmp + dom_s + "_pub.txt";
-    std::remove(pub_sf.c_str());
-    std::vector<std::string> pub_args = {
-        "--role", "pub", "--domain", dom_s, "--topic", cfg.topic,
-        "--channel", cfg.channel, "--verify-mode", vmode_s,
-        "--sizes", sizes_s, "--counts", cnts_s,
-        "--rate", std::to_string(cfg.rate),
-        "--coalesce-us", std::to_string(cfg.coalesce_us),
-        "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
-        "--bp-pct", std::to_string(cfg.bp_pct),
-        "--warmup-ms", "80", "--quiet", "--stats-file", pub_sf
-    };
-    if (cfg.sustained_seconds > 0) {
-        pub_args.insert(pub_args.end(), {"--sustained-seconds", std::to_string(cfg.sustained_seconds)});
+    std::vector<ChildProc> pubs;
+    pubs.reserve(static_cast<size_t>(num_pubs));
+    for (int p = 0; p < num_pubs; ++p) {
+        std::string pub_sf = base_tmp + dom_s + "_pub_" + std::to_string(p) + ".txt";
+        std::remove(pub_sf.c_str());
+        std::vector<std::string> pub_args = {
+            "--role", "pub", "--domain", dom_s, "--topic", cfg.topic,
+            "--channel", cfg.channel, "--verify-mode", vmode_s,
+            "--sizes", sizes_s, "--counts", cnts_s,
+            "--pubs", std::to_string(num_pubs),
+            "--rate", std::to_string(cfg.rate),
+            "--coalesce-us", std::to_string(cfg.coalesce_us),
+            "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
+            "--bp-pct", std::to_string(cfg.bp_pct),
+            "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
+            "--warmup-ms", "80", "--quiet", "--stats-file", pub_sf
+        };
+        if (p > 0)               pub_args.push_back("--suppress-run-ctrl");
+        if (!cfg.bp_enabled)     pub_args.push_back("--no-backpressure");
+        if (cfg.via_async_queue) pub_args.push_back("--via-async-queue");
+        pubs.push_back(spawn_self(cfg.exe_path, pub_args, "pub", pub_sf));
     }
-    if (cfg.burst_repeats > 0) {
-        pub_args.insert(pub_args.end(), {"--burst-repeats", std::to_string(cfg.burst_repeats)});
-    }
-    if (!cfg.bp_enabled)     pub_args.push_back("--no-backpressure");
-    if (cfg.via_async_queue) pub_args.push_back("--via-async-queue");
-    ChildProc pub = spawn_self(cfg.exe_path, pub_args, "pub", pub_sf);
 
-    const bool pub_finished = wait_child(pub, 180000);
-    if (!pub_finished) kill_child_hard(pub);
-
-    // 4) 모든 Sub 병렬 대기 (최대 8초) 후 잔여분 즉시 종료 (직렬 대기 프리징 완전 제거)
+    wait_children_parallel(pubs, 180000);
     wait_children_parallel(subs, 8000);
     signal_domain_stop_and_wait(cfg.domain_id, subs, &host, 3000);
     const uint64_t wall_t1 = steady_now_ns();
     const double wall_sec  = std::max(1e-6, static_cast<double>(wall_t1 - wall_t0) / 1e9);
 
-    // 5) 통계 집계 (통합 히스토그램 + CPU/메모리)
     ParsedStats host_st = load_stats_file(host_sf);
-    ParsedStats pub_st  = load_stats_file(pub_sf);
     std::remove(host_sf.c_str());
-    std::remove(pub_sf.c_str());
 
+    uint64_t total_cpu_us = host_st.cpu_us;
+    uint64_t total_pub_cnt = 0, total_doorbells = 0, total_bp_waits = 0;
     std::map<uint32_t, PubRunRecord> pub_run_map;
-    for (const auto& pr : pub_st.pub_runs) pub_run_map[pr.run_id] = pr;
+    for (auto& p : pubs) {
+        ParsedStats pst = load_stats_file(p.stats_file);
+        std::remove(p.stats_file.c_str());
+        total_cpu_us    += pst.cpu_us;
+        total_pub_cnt   += pst.pub;
+        total_doorbells += pst.doorbell;
+        total_bp_waits  += pst.bp_waits;
+        for (const auto& pr : pst.pub_runs) {
+            auto& dst = pub_run_map[pr.run_id];
+            if (dst.run_id == 0) {
+                dst = pr;
+            } else {
+                dst.count     += pr.count;
+                dst.t0_ns      = std::min(dst.t0_ns, pr.t0_ns);
+                dst.t1_ns      = std::max(dst.t1_ns, pr.t1_ns);
+                dst.doorbells += pr.doorbells;
+                dst.bp_waits  += pr.bp_waits;
+                dst.max_occ    = std::max(dst.max_occ, pr.max_occ);
+                dst.api_avg_us = (dst.api_avg_us + pr.api_avg_us) * 0.5;
+                dst.api_p99_us = std::max(dst.api_p99_us, pr.api_p99_us);
+            }
+        }
+    }
 
     struct AggRun {
         uint32_t msg_size = 0, expected = 0;
-        uint64_t sum_recv = 0, sum_loss = 0, sum_dup = 0, sum_corrupt = 0;
-        uint64_t reports = 0;
-        bool counts_match = true;
+        uint64_t sum_recv = 0, sum_dup = 0, sum_corrupt = 0;
         uint64_t sum_ov_ev = 0, sum_ov_sk = 0;
         uint64_t min_first_ns = UINT64_MAX, max_last_ns = 0;
         LatencyHistogram pooled_hist;
     };
     std::map<uint32_t, AggRun> agg;
-    const bool extended = cfg.sustained_seconds > 0 || cfg.burst_repeats > 0;
-    const char* pattern = cfg.sustained_seconds > 0 ? "sustained" : "burst";
-    const size_t expected_runs = cfg.sizes.size() * cfg.counts.size();
-    if (extended) {
-        uint32_t id = 1;
-        for (auto size : cfg.sizes) for (auto count : cfg.counts) {
-            auto& a = agg[id++];
-            a.msg_size = size;
-            a.expected = count;
-        }
-    }
-    LatencyHistogram overall_hist;
-    uint64_t total_dup = 0;
-    bool all_runs_pass = true, all_rate_met = true;
-    uint64_t previous_end = 0;
-    double total_pub_ms = 0, max_all_sub_ms = 0;
 
-    uint64_t total_cpu_us   = host_st.cpu_us + pub_st.cpu_us;
     uint64_t sum_sub_pss_kb = 0, sub_loaded = 0;
     uint64_t total_corrupt  = 0, total_self_echo = 0, total_loss = 0, total_ov_ev = 0, total_ov_sk = 0;
     uint64_t total_expected_msgs = 0, total_received_msgs = 0;
+    uint64_t slow_sub_recv = 0, slow_sub_ov = 0;
 
     for (auto& s : subs) {
         ParsedStats st = load_stats_file(s.stats_file);
@@ -1988,16 +2398,15 @@ int run_bench_suite(const Config& cfg) {
             sum_sub_pss_kb += st.pss_kb;
             ++sub_loaded;
         }
+        if (s.is_slow) {
+            slow_sub_recv += st.recv;
+            slow_sub_ov   += st.ov_ev;
+            continue;
+        }
         for (const auto& r : st.runs) {
             auto& a = agg[r.run_id];
-            if (extended) {
-                a.counts_match = a.counts_match && a.msg_size == r.msg_size &&
-                    a.expected == r.expected_count && r.received_count == a.expected;
-            } else {
-                a.msg_size = r.msg_size;
-                a.expected = r.expected_count;
-            }
-            ++a.reports;
+            a.msg_size     = r.msg_size;
+            a.expected     = r.expected_count;
             a.sum_recv    += r.received_count;
             a.sum_dup     += r.dup_count;
             a.sum_corrupt += r.corrupt_count;
@@ -2023,16 +2432,15 @@ int run_bench_suite(const Config& cfg) {
               << std::setw(9)  << "P99.9us"
               << std::setw(9)  << "Max(us)"
               << "Occ%\n"
-              << std::string(110, '-') << "\n";
+              << std::string(112, '-') << "\n";
 
     double last_avg_us = 0, last_p99_us = 0, last_p999_us = 0, last_all_sub_ms = 0, last_pub_ms = 0;
     double last_api_avg_us = 0, last_api_p99_us = 0, max_occ_pct = 0;
 
     for (auto& kv : agg) {
         auto& a = kv.second;
-        const uint64_t exp_total = static_cast<uint64_t>(a.expected) * static_cast<uint64_t>(cfg.subs);
+        const uint64_t exp_total = static_cast<uint64_t>(a.expected) * static_cast<uint64_t>(num_healthy);
         const uint64_t loss      = (exp_total > a.sum_recv) ? (exp_total - a.sum_recv) : 0;
-        a.sum_loss               = loss;
         total_expected_msgs     += exp_total;
         total_received_msgs     += a.sum_recv;
         total_loss              += loss;
@@ -2058,50 +2466,6 @@ int run_bench_suite(const Config& cfg) {
         last_p99_us     = a.pooled_hist.percentile_us(0.99);
         last_p999_us    = a.pooled_hist.percentile_us(0.999);
 
-        if (extended) {
-            const bool pub_present = pit != pub_run_map.end() && pit->second.count == a.expected;
-            const bool run_pass = pub_present && a.reports == static_cast<uint64_t>(cfg.subs) &&
-                a.counts_match && a.sum_recv == exp_total && a.sum_dup == 0 &&
-                a.sum_corrupt == 0 && a.sum_ov_ev == 0 && a.sum_ov_sk == 0;
-            total_dup += a.sum_dup;
-            overall_hist.merge(a.pooled_hist);
-            total_pub_ms += pub_ms;
-            max_all_sub_ms = std::max(max_all_sub_ms, all_sub_ms);
-            const double gap_ms = pub_present && previous_end > 0 && pit->second.t0_ns >= previous_end
-                ? static_cast<double>(pit->second.t0_ns - previous_end) / 1e6 : 0.0;
-            const bool gap_met = cfg.burst_repeats == 0 || kv.first == 1 || gap_ms >= 1000.0;
-            all_runs_pass = all_runs_pass && run_pass && gap_met;
-            if (pub_present) previous_end = pit->second.t1_ns;
-            bool rate_met = true;
-            if (cfg.sustained_seconds > 0) {
-                rate_met = pub_present && pit->second.second_bins.size() == static_cast<size_t>(cfg.sustained_seconds + 1);
-                if (rate_met) {
-                    const auto& bins = pit->second.second_bins;
-                    rate_met = bins.back() == 0 && std::accumulate(bins.begin(), bins.end(), uint64_t{0}) == a.expected;
-                }
-                all_rate_met = all_rate_met && rate_met;
-            }
-            std::cout << "PERF_JSON {\"test\":\"bench_run\",\"pattern\":\"" << pattern
-                      << "\",\"run\":" << kv.first << ",\"subs\":" << cfg.subs
-                      << ",\"rate\":" << cfg.rate << ",\"count\":" << a.expected
-                      << ",\"expected\":" << exp_total << ",\"received\":" << a.sum_recv
-                      << ",\"loss\":" << loss << ",\"duplicates\":" << a.sum_dup
-                      << ",\"corrupt\":" << a.sum_corrupt << ",\"overrun_events\":" << a.sum_ov_ev
-                      << ",\"overrun_skipped\":" << a.sum_ov_sk
-                      << ",\"sub_reports\":" << a.reports << ",\"pub_ms\":" << pub_ms
-                      << ",\"all_sub_ms\":" << all_sub_ms << ",\"gap_ms\":" << gap_ms
-                      << ",\"avg_us\":" << last_avg_us << ",\"p99_us\":" << last_p99_us
-                      << ",\"p999_us\":" << last_p999_us << ",\"max_ring_occ_pct_to_date\":" << occ_pct
-                      << ",\"doorbell_pct\":" << (pub_present && exp_total ? 100.0 * static_cast<double>(pit->second.doorbells) / static_cast<double>(exp_total) : 0.0)
-                      << ",\"rate_met\":" << (cfg.sustained_seconds > 0 ? (rate_met ? "true" : "false") : "null")
-                      << ",\"publish_completed_per_second\":[";
-            if (pub_present) {
-                const auto& bins = pit->second.second_bins;
-                for (size_t i = 0; i < bins.size(); ++i) std::cout << (i ? "," : "") << bins[i];
-            }
-            std::cout << "],\"pass\":" << (run_pass && gap_met ? "true" : "false") << "}\n";
-        }
-
         std::ostringstream ratio, ov_s;
         ratio << a.sum_recv << "/" << exp_total;
         ov_s  << a.sum_ov_ev << "(" << a.sum_ov_sk << ")";
@@ -2123,48 +2487,47 @@ int run_bench_suite(const Config& cfg) {
                   << std::setprecision(1) << occ_pct << "%\n";
     }
 
-    const uint64_t legacy_sendto = pub_st.pub * static_cast<uint64_t>(cfg.subs);
+    const uint64_t legacy_sendto = total_pub_cnt * static_cast<uint64_t>(cfg.subs);
     const double db_ratio = legacy_sendto
-        ? (100.0 * static_cast<double>(pub_st.doorbell) / static_cast<double>(legacy_sendto)) : 0.0;
+        ? (100.0 * static_cast<double>(total_doorbells) / static_cast<double>(legacy_sendto)) : 0.0;
     const double total_cpu_pct = 100.0 * (static_cast<double>(total_cpu_us) / 1e6) / wall_sec;
     const uint64_t avg_sub_pss_kb = sub_loaded ? (sum_sub_pss_kb / sub_loaded) : 0;
 
-    // 엄격한 PASS 판정: 유실 0건 + 손상 0건 + 자기 에코 0건 (+ allow_overrun 아니면 오버런 0건)
-    if (extended) {
-        last_avg_us = overall_hist.avg_us();
-        last_p99_us = overall_hist.percentile_us(0.99);
-        last_p999_us = overall_hist.percentile_us(0.999);
-        last_pub_ms = total_pub_ms;
-        last_all_sub_ms = max_all_sub_ms;
-    }
     const bool pass = !agg.empty() &&
-                      (!extended || (pub_finished && all_runs_pass && agg.size() == expected_runs &&
-                          pub_run_map.size() == expected_runs && sub_loaded == static_cast<uint64_t>(cfg.subs))) &&
                       (total_received_msgs == total_expected_msgs) &&
                       (total_loss == 0) &&
                       (total_corrupt == 0) &&
                       (total_self_echo == 0) &&
                       (cfg.allow_overrun || total_ov_ev == 0);
 
-    std::cout << std::string(110, '-') << "\n"
+    std::cout << std::string(112, '-') << "\n"
               << "Pub API Time  : avg=" << std::fixed << std::setprecision(2) << last_api_avg_us
-              << "us, p99=" << last_api_p99_us << "us | BP Waits=" << pub_st.bp_waits
+              << "us, p99=" << last_api_p99_us << "us | BP Waits=" << total_bp_waits
+              << " (Soft=" << cfg.bp_soft_pct << "%/Hard=" << cfg.bp_pct << "%)"
               << " | MaxRingOcc=" << std::setprecision(1) << max_occ_pct << "%\n"
-              << "Doorbell UDP  : " << pub_st.doorbell << " / " << legacy_sendto
+              << "Doorbell UDP  : " << total_doorbells << " / " << legacy_sendto
               << " (" << std::setprecision(3) << db_ratio << "%)\n"
               << "Resource      : TotalCPU=" << std::setprecision(1) << total_cpu_pct
-              << "% (sum across " << (cfg.subs + 2) << " procs) | HostRSS=" << host_st.rss_kb
-              << "KB | AvgSubPSS=" << avg_sub_pss_kb << "KB\n"
-              << "Integrity     : loss=" << total_loss << ", corrupt=" << total_corrupt
+              << "% (sum across " << (cfg.subs + num_pubs + 1) << " procs) | HostRSS=" << host_st.rss_kb
+              << "KB | AvgSubPSS=" << avg_sub_pss_kb << "KB\n";
+    if (num_slow > 0) {
+        std::cout << "Slow Isolation: HealthySubs=" << num_healthy << " (loss=" << total_loss
+                  << ") | SlowSubs=" << num_slow << " (recv=" << slow_sub_recv
+                  << ", ov=" << slow_sub_ov << ")\n";
+    }
+    std::cout << "Integrity     : loss=" << total_loss << ", corrupt=" << total_corrupt
               << ", self_echo=" << total_self_echo << ", ov=" << total_ov_ev
               << "(" << total_ov_sk << ") -> " << (pass ? "[PASS]" : "[FAIL]") << "\n";
 
-    // GPT / CI 자동 파싱용 1줄 JSON 요약
-    std::cout << "PERF_JSON {\"test\":\"bench\",\"subs\":" << cfg.subs
+    std::cout << "PERF_JSON {\"test\":\"bench\",\"pubs\":" << num_pubs
+              << ",\"subs\":" << cfg.subs
+              << ",\"slow_subs\":" << num_slow
               << ",\"rate\":" << cfg.rate
               << ",\"async\":" << (cfg.via_async_queue ? "true" : "false")
               << ",\"channel\":\"" << cfg.channel << "\""
               << ",\"coalesce_us\":" << cfg.coalesce_us
+              << ",\"soft_bp_pct\":" << cfg.bp_soft_pct
+              << ",\"bp_waits\":" << total_bp_waits
               << ",\"expected\":" << total_expected_msgs
               << ",\"received\":" << total_received_msgs
               << ",\"loss\":" << total_loss
@@ -2182,16 +2545,7 @@ int run_bench_suite(const Config& cfg) {
               << ",\"max_ring_occ_pct\":" << std::setprecision(2) << max_occ_pct
               << ",\"total_cpu_pct\":" << std::setprecision(2) << total_cpu_pct
               << ",\"avg_sub_pss_kb\":" << avg_sub_pss_kb
-              ;
-    if (extended) {
-        std::cout << ",\"pattern\":\"" << pattern << "\",\"runs\":" << expected_runs
-                  << ",\"count_per_run\":" << cfg.counts.front()
-                  << ",\"sustained_seconds\":" << cfg.sustained_seconds
-                  << ",\"duplicates\":" << total_dup
-                  << ",\"rate_met\":" << (cfg.sustained_seconds > 0 ? (all_rate_met ? "true" : "false") : "null")
-                  << ",\"wall_ms\":" << wall_sec * 1000.0;
-    }
-    std::cout << ",\"pass\":" << (pass ? "true" : "false") << "}\n\n";
+              << ",\"pass\":" << (pass ? "true" : "false") << "}\n\n";
 
     ShmMapping::unlink_posix_if_needed(cfg.domain_id);
     PeerRegistry::unlink_posix(cfg.domain_id);
@@ -2199,7 +2553,533 @@ int run_bench_suite(const Config& cfg) {
 }
 
 // ============================================================================
-// [시험 2] 혼재 통합 시험: 고빈도 가변크기 SHM + 저빈도 UDP + 초당 0건 유휴 앱 (--role mixed)
+// [시험 5] 13단계 초당 평균 정속 지속 반복 시험 (--role sustained)
+// ============================================================================
+int run_sustained_suite(const Config& cfg) {
+    ShmMapping::unlink_posix_if_needed(cfg.domain_id);
+    PeerRegistry::unlink_posix(cfg.domain_id);
+
+    const std::string base_tmp =
+#ifdef _WIN32
+        "shm_sust_tmp_";
+#else
+        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_sust_tmp_";
+#endif
+    const std::string dom_s   = std::to_string(cfg.domain_id);
+    const std::string rates_s = join_u32_csv(cfg.rates);
+    const std::string vmode_s = (cfg.vmode == VerifyMode::FNV) ? "fnv"
+                              : (cfg.vmode == VerifyMode::NONE) ? "none" : "fast64";
+    const int total_runs = static_cast<int>(cfg.rates.size()) * std::max(1, cfg.rounds);
+    const int safe_dur_s = std::max(120, cfg.warmup_sec + total_runs * (cfg.stage_sec + 5) + 60);
+
+    std::cout << "======================================================================================================================\n"
+              << " [TEST 5] Sustained Rate Multi-Stage Test (" << cfg.rates.size() << " stages x " << cfg.stage_sec
+              << "s x " << cfg.rounds << " round(s) | " << cfg.subs << " Subs | " << cfg.size << "B)\n"
+              << "  Rates   : " << rates_s << " msg/s\n"
+              << "  Policy  : Coalesce=" << cfg.coalesce_us << "us | BP=Soft " << cfg.bp_soft_pct
+              << "%/Hard " << cfg.bp_pct << "% | Strict 0-Loss Ceiling<="
+              << (cfg.strict_max_rate ? std::to_string(cfg.strict_max_rate) : "ALL") << " msg/s\n"
+              << "======================================================================================================================\n"
+              << std::flush;
+
+    std::string host_sf = base_tmp + dom_s + "_host.txt";
+    std::remove(host_sf.c_str());
+    ChildProc host = spawn_self(cfg.exe_path,
+        {"--role", "host", "--domain", dom_s, "--topic", "__sust_host__",
+         "--idle-poll-ms", std::to_string(cfg.idle_poll_ms),
+         "--duration", std::to_string(safe_dur_s), "--quiet", "--stats-file", host_sf},
+        "host", host_sf);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::vector<ChildProc> subs;
+    subs.reserve(static_cast<size_t>(cfg.subs));
+    for (int i = 0; i < cfg.subs; ++i) {
+        std::string sf = base_tmp + dom_s + "_sub_" + std::to_string(i) + ".txt";
+        std::remove(sf.c_str());
+        subs.push_back(spawn_self(cfg.exe_path,
+            {"--role", "sub", "--domain", dom_s, "--topic", cfg.topic,
+             "--channel", cfg.channel, "--verify-mode", vmode_s,
+             "--idle-poll-ms", std::to_string(cfg.idle_poll_ms),
+             "--expect-runs", std::to_string(total_runs),
+             "--mark-ready", "--signal-run-done",
+             "--duration", std::to_string(safe_dur_s), "--quiet", "--stats-file", sf},
+            "sub", sf));
+    }
+    wait_for_ready_subs_barrier(cfg.domain_id, static_cast<uint32_t>(cfg.subs), 20000);
+
+    std::string pub_sf = base_tmp + dom_s + "_pub.txt";
+    std::remove(pub_sf.c_str());
+    std::vector<std::string> pub_args = {
+        "--role", "pub-sustained", "--domain", dom_s, "--topic", cfg.topic,
+        "--channel", cfg.channel, "--verify-mode", vmode_s,
+        "--size", std::to_string(cfg.size),
+        "--rates", rates_s,
+        "--stage-sec", std::to_string(cfg.stage_sec),
+        "--warmup-sec", std::to_string(cfg.warmup_sec),
+        "--rounds", std::to_string(cfg.rounds),
+        "--expect-subs", std::to_string(cfg.subs),
+        "--coalesce-us", std::to_string(cfg.coalesce_us),
+        "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
+        "--bp-pct", std::to_string(cfg.bp_pct),
+        "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
+        "--quiet", "--stats-file", pub_sf
+    };
+    if (!cfg.bp_enabled)     pub_args.push_back("--no-backpressure");
+    if (cfg.via_async_queue) pub_args.push_back("--via-async-queue");
+    ChildProc pub = spawn_self(cfg.exe_path, pub_args, "pub_sustained", pub_sf);
+
+    const bool pub_finished = wait_child(pub, static_cast<uint32_t>(safe_dur_s * 1000));
+    if (!pub_finished) kill_child_hard(pub);
+    wait_children_parallel(subs, 8000);
+    signal_domain_stop_and_wait(cfg.domain_id, subs, &host, 3000);
+
+    ParsedStats host_st = load_stats_file(host_sf); std::remove(host_sf.c_str());
+    ParsedStats pub_st  = load_stats_file(pub_sf);  std::remove(pub_sf.c_str());
+
+    std::vector<ParsedStats> sub_stats;
+    sub_stats.reserve(subs.size());
+    for (auto& s : subs) {
+        sub_stats.push_back(load_stats_file(s.stats_file));
+        std::remove(s.stats_file.c_str());
+    }
+
+    std::map<uint32_t, std::vector<const LatencySummary*>> sub_by_run;
+    for (const auto& st : sub_stats) {
+        for (const auto& r : st.runs) {
+            sub_by_run[r.run_id].push_back(&r);
+        }
+    }
+
+    std::cout << std::left
+              << std::setw(8)  << "Target"
+              << std::setw(9)  << "Achieved"
+              << std::setw(18) << "Recv/Expected"
+              << std::setw(9)  << "Ov(Sk)"
+              << std::setw(7)  << "BP"
+              << std::setw(8)  << "Avg(us)"
+              << std::setw(8)  << "P99(us)"
+              << std::setw(9)  << "P99.9us"
+              << std::setw(13) << "1sP99Min/Max"
+              << std::setw(7)  << "DB%"
+              << std::setw(7)  << "Occ%"
+              << std::setw(7)  << "CPU%"
+              << "Status\n"
+              << std::string(126, '-') << "\n";
+
+    bool overall_pass = pub_finished && pub_st.pub_runs.size() == static_cast<size_t>(total_runs);
+    uint64_t pss_first_kb = 0, pss_last_kb = 0;
+
+    for (const auto& pr : pub_st.pub_runs) {
+        const double stage_sec = std::max(1e-6, static_cast<double>(pr.t1_ns - pr.t0_ns) / 1e9);
+        const double achieved  = static_cast<double>(pr.count) / stage_sec;
+        const uint64_t exp_tot = static_cast<uint64_t>(pr.count) * static_cast<uint64_t>(cfg.subs);
+
+        uint64_t recv_tot = 0, corrupt_tot = 0, echo_tot = 0, ov_ev = 0, ov_sk = 0, dup_tot = 0;
+        bool sub_counts_ok = true;
+        uint64_t cpu_us_sum = pr.run_cpu_us;
+        uint64_t pss_sum = 0, pss_cnt = 0;
+        double   p99_1s_min = 1e18, p99_1s_max = 0.0;
+        LatencyHistogram pooled;
+
+        auto it = sub_by_run.find(pr.run_id);
+        if (it != sub_by_run.end()) {
+            for (const LatencySummary* r : it->second) {
+                recv_tot    += r->received_count;
+                dup_tot     += r->dup_count;
+                sub_counts_ok = sub_counts_ok && r->received_count == pr.count;
+                corrupt_tot += r->corrupt_count;
+                echo_tot    += r->self_echo_count;
+                ov_ev       += r->overrun_events;
+                ov_sk       += r->overrun_skipped;
+                cpu_us_sum  += r->run_cpu_us;
+                if (r->pss_kb > 0) { pss_sum += r->pss_kb; ++pss_cnt; }
+                if (r->p99_1s_min_us > 0.0 && r->p99_1s_min_us < p99_1s_min) p99_1s_min = r->p99_1s_min_us;
+                if (r->p99_1s_max_us > p99_1s_max) p99_1s_max = r->p99_1s_max_us;
+                pooled.merge(r->hist);
+            }
+        }
+        const uint64_t loss = (exp_tot > recv_tot) ? (exp_tot - recv_tot) : 0;
+        const uint64_t avg_pss = pss_cnt ? (pss_sum / pss_cnt) : 0;
+        if (pss_first_kb == 0 && avg_pss > 0) pss_first_kb = avg_pss;
+        if (avg_pss > 0) pss_last_kb = avg_pss;
+
+        const double db_pct   = exp_tot ? (100.0 * static_cast<double>(pr.doorbells) / static_cast<double>(exp_tot)) : 0.0;
+        const double occ_pct  = 100.0 * static_cast<double>(pr.max_occ) / static_cast<double>(RING_SLOT_COUNT);
+        const double cpu_pct  = 100.0 * (static_cast<double>(cpu_us_sum) / 1e6) / stage_sec;
+        const bool is_strict  = (cfg.strict_max_rate == 0) || (pr.target_rate <= cfg.strict_max_rate);
+        const bool reports_ok = it != sub_by_run.end() && it->second.size() == static_cast<size_t>(cfg.subs);
+        const uint64_t target_count = static_cast<uint64_t>(pr.target_rate) * static_cast<uint64_t>(cfg.stage_sec);
+        const bool rate_met = !cfg.via_async_queue && pr.second_bins.size() == static_cast<size_t>(cfg.stage_sec + 1) &&
+            pr.second_bins.back() == 0 && pr.count == target_count;
+        const bool stage_pass = reports_ok && pr.count > 0 && corrupt_tot == 0 && echo_tot == 0 && dup_tot == 0 &&
+                                (!is_strict || (sub_counts_ok && recv_tot == exp_tot && loss == 0 && ov_ev == 0 && ov_sk == 0));
+        if (!stage_pass) overall_pass = false;
+
+        std::ostringstream ratio, ov_s, w_s;
+        ratio << recv_tot << "/" << exp_tot;
+        ov_s  << ov_ev << "(" << ov_sk << ")";
+        if (p99_1s_min < 1e17) {
+            w_s << static_cast<uint64_t>(p99_1s_min) << "/" << static_cast<uint64_t>(p99_1s_max);
+        } else {
+            w_s << "-";
+        }
+
+        std::cout << std::left
+                  << std::setw(8)  << pr.target_rate
+                  << std::setw(9)  << static_cast<uint64_t>(achieved)
+                  << std::setw(18) << ratio.str()
+                  << std::setw(9)  << ov_s.str()
+                  << std::setw(7)  << pr.bp_waits
+                  << std::fixed << std::setprecision(1)
+                  << std::setw(8)  << pooled.avg_us()
+                  << std::setw(8)  << pooled.percentile_us(0.99)
+                  << std::setw(9)  << pooled.percentile_us(0.999)
+                  << std::setw(13) << w_s.str()
+                  << std::setw(7)  << db_pct
+                  << std::setw(7)  << occ_pct
+                  << std::setw(7)  << cpu_pct
+                  << (stage_pass ? (is_strict ? "PASS" : "STRESS_OK") : "FAIL") << "\n";
+
+        std::cout << "PERF_JSON {\"test\":\"sustained\",\"run_id\":" << pr.run_id
+                  << ",\"subs\":" << cfg.subs
+                  << ",\"size\":" << cfg.size
+                  << ",\"stage_sec\":" << cfg.stage_sec
+                  << ",\"target_rate\":" << pr.target_rate
+                  << ",\"target_count\":" << target_count
+                  << ",\"published\":" << pr.count
+                  << ",\"pub_ms\":" << stage_sec * 1000.0
+                  << ",\"rate_met\":" << (cfg.via_async_queue ? "null" : (rate_met ? "true" : "false"))
+                  << ",\"publish_completed_per_second\":[";
+        for (size_t i = 0; i < pr.second_bins.size(); ++i) std::cout << (i ? "," : "") << pr.second_bins[i];
+        std::cout << "]"
+                  << ",\"duplicates\":" << dup_tot
+                  << ",\"achieved_rate\":" << std::setprecision(1) << achieved
+                  << ",\"coalesce_us\":" << cfg.coalesce_us
+                  << ",\"soft_bp_pct\":" << cfg.bp_soft_pct
+                  << ",\"expected\":" << exp_tot
+                  << ",\"received\":" << recv_tot
+                  << ",\"loss\":" << loss
+                  << ",\"corrupt\":" << corrupt_tot
+                  << ",\"self_echo\":" << echo_tot
+                  << ",\"overrun_events\":" << ov_ev
+                  << ",\"overrun_skipped\":" << ov_sk
+                  << ",\"bp_waits\":" << pr.bp_waits
+                  << ",\"pub_api_avg_us\":" << std::setprecision(2) << pr.api_avg_us
+                  << ",\"avg_us\":" << std::setprecision(2) << pooled.avg_us()
+                  << ",\"p99_us\":" << std::setprecision(2) << pooled.percentile_us(0.99)
+                  << ",\"p999_us\":" << std::setprecision(2) << pooled.percentile_us(0.999)
+                  << ",\"p99_1s_min_us\":" << std::setprecision(1) << (p99_1s_min < 1e17 ? p99_1s_min : 0.0)
+                  << ",\"p99_1s_max_us\":" << std::setprecision(1) << p99_1s_max
+                  << ",\"doorbell_pct\":" << std::setprecision(3) << db_pct
+                  << ",\"max_ring_occ_pct\":" << std::setprecision(2) << occ_pct
+                  << ",\"total_cpu_pct\":" << std::setprecision(2) << cpu_pct
+                  << ",\"avg_sub_pss_kb\":" << avg_pss
+                  << ",\"strict_gate\":" << (is_strict ? "true" : "false")
+                  << ",\"pass\":" << (stage_pass ? "true" : "false") << "}\n";
+    }
+
+    std::cout << std::string(126, '-') << "\n"
+              << "PSS Drift     : FirstStageAvg=" << pss_first_kb << "KB -> LastStageAvg=" << pss_last_kb
+              << "KB | HostRSS=" << host_st.rss_kb << "KB | Overall=" << (overall_pass ? "[PASS]" : "[FAIL]") << "\n\n";
+
+    ShmMapping::unlink_posix_if_needed(cfg.domain_id);
+    PeerRegistry::unlink_posix(cfg.domain_id);
+    return overall_pass ? 0 : 1;
+}
+
+// ============================================================================
+// [시험 6] 13단계 일괄 버스트 + 1초 휴지 반복 시험 (--role burst-cycle)
+// ============================================================================
+int run_burst_cycle_suite(const Config& cfg) {
+    ShmMapping::unlink_posix_if_needed(cfg.domain_id);
+    PeerRegistry::unlink_posix(cfg.domain_id);
+
+    const std::string base_tmp =
+#ifdef _WIN32
+        "shm_bcyc_tmp_";
+#else
+        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_bcyc_tmp_";
+#endif
+    const std::string dom_s   = std::to_string(cfg.domain_id);
+    const std::string cnts_s  = join_u32_csv(cfg.counts);
+    const std::string vmode_s = (cfg.vmode == VerifyMode::FNV) ? "fnv"
+                              : (cfg.vmode == VerifyMode::NONE) ? "none" : "fast64";
+    const int total_runs = static_cast<int>(cfg.counts.size()) * std::max(1, cfg.cycles);
+    const int safe_dur_s = std::max(120, total_runs * ((cfg.rest_ms / 1000) + 5) + 60);
+
+    std::cout << "======================================================================================================================\n"
+              << " [TEST 6] Periodic Burst + " << cfg.rest_ms << "ms Rest Cycle Test ("
+              << cfg.counts.size() << " stages x " << cfg.cycles << " cycles | "
+              << cfg.subs << " Subs | " << cfg.size << "B)\n"
+              << "  Counts  : " << cnts_s << " msgs/cycle\n"
+              << "  Policy  : Coalesce=" << cfg.coalesce_us << "us | BP=Soft " << cfg.bp_soft_pct
+              << "%/Hard " << cfg.bp_pct << "% | Strict 0-Loss Ceiling<="
+              << (cfg.strict_max_burst ? std::to_string(cfg.strict_max_burst) : "ALL") << " msgs\n"
+              << "======================================================================================================================\n"
+              << std::flush;
+
+    std::string host_sf = base_tmp + dom_s + "_host.txt";
+    std::remove(host_sf.c_str());
+    ChildProc host = spawn_self(cfg.exe_path,
+        {"--role", "host", "--domain", dom_s, "--topic", "__bcyc_host__",
+         "--idle-poll-ms", std::to_string(cfg.idle_poll_ms),
+         "--duration", std::to_string(safe_dur_s), "--quiet", "--stats-file", host_sf},
+        "host", host_sf);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::vector<ChildProc> subs;
+    subs.reserve(static_cast<size_t>(cfg.subs));
+    for (int i = 0; i < cfg.subs; ++i) {
+        std::string sf = base_tmp + dom_s + "_sub_" + std::to_string(i) + ".txt";
+        std::remove(sf.c_str());
+        subs.push_back(spawn_self(cfg.exe_path,
+            {"--role", "sub", "--domain", dom_s, "--topic", cfg.topic,
+             "--channel", cfg.channel, "--verify-mode", vmode_s,
+             "--idle-poll-ms", std::to_string(cfg.idle_poll_ms),
+             "--expect-runs", std::to_string(total_runs),
+             "--mark-ready", "--signal-run-done",
+             "--duration", std::to_string(safe_dur_s), "--quiet", "--stats-file", sf},
+            "sub", sf));
+    }
+    wait_for_ready_subs_barrier(cfg.domain_id, static_cast<uint32_t>(cfg.subs), 20000);
+
+    std::string pub_sf = base_tmp + dom_s + "_pub.txt";
+    std::remove(pub_sf.c_str());
+    std::vector<std::string> pub_args = {
+        "--role", "pub-burst-cycle", "--domain", dom_s, "--topic", cfg.topic,
+        "--channel", cfg.channel, "--verify-mode", vmode_s,
+        "--size", std::to_string(cfg.size),
+        "--counts", cnts_s,
+        "--cycles", std::to_string(cfg.cycles),
+        "--rest-ms", std::to_string(cfg.rest_ms),
+        "--expect-subs", std::to_string(cfg.subs),
+        "--coalesce-us", std::to_string(cfg.coalesce_us),
+        "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
+        "--bp-pct", std::to_string(cfg.bp_pct),
+        "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
+        "--quiet", "--stats-file", pub_sf
+    };
+    if (!cfg.bp_enabled)     pub_args.push_back("--no-backpressure");
+    if (cfg.via_async_queue) pub_args.push_back("--via-async-queue");
+    ChildProc pub = spawn_self(cfg.exe_path, pub_args, "pub_burst_cycle", pub_sf);
+
+    const bool pub_finished = wait_child(pub, static_cast<uint32_t>(safe_dur_s * 1000));
+    if (!pub_finished) kill_child_hard(pub);
+    wait_children_parallel(subs, 8000);
+    signal_domain_stop_and_wait(cfg.domain_id, subs, &host, 3000);
+
+    ParsedStats host_st = load_stats_file(host_sf); std::remove(host_sf.c_str());
+    ParsedStats pub_st  = load_stats_file(pub_sf);  std::remove(pub_sf.c_str());
+
+    std::vector<ParsedStats> sub_stats;
+    sub_stats.reserve(subs.size());
+    for (auto& s : subs) {
+        sub_stats.push_back(load_stats_file(s.stats_file));
+        std::remove(s.stats_file.c_str());
+    }
+
+    std::map<uint32_t, std::vector<const LatencySummary*>> sub_by_run;
+    for (const auto& st : sub_stats) {
+        for (const auto& r : st.runs) {
+            sub_by_run[r.run_id].push_back(&r);
+        }
+    }
+
+    std::map<uint32_t, std::vector<const PubRunRecord*>> pub_by_stage;
+    for (const auto& pr : pub_st.pub_runs) {
+        pub_by_stage[pr.stage_id].push_back(&pr);
+    }
+
+    std::cout << std::left
+              << std::setw(7)  << "Burst"
+              << std::setw(18) << "Recv/Expected"
+              << std::setw(8)  << "Ov(Sk)"
+              << std::setw(7)  << "BP"
+              << std::setw(9)  << "PubAvgMs"
+              << std::setw(10) << "SubAvgMs"
+              << std::setw(10) << "SubP95Ms"
+              << std::setw(9)  << "WakeP99"
+              << std::setw(8)  << "P99(us)"
+              << std::setw(9)  << "P99.9us"
+              << std::setw(7)  << "Occ%"
+              << std::setw(9)  << "RestCPU%"
+              << "Status\n"
+              << std::string(126, '-') << "\n";
+
+    bool overall_pass = pub_finished && pub_st.pub_runs.size() == static_cast<size_t>(total_runs) && pub_by_stage.size() == cfg.counts.size();
+    uint64_t pss_first_kb = 0, pss_last_kb = 0;
+
+    uint64_t prev_pub_end = 0;
+    for (const auto& kv : pub_by_stage) {
+        const auto& prs = kv.second;
+        if (prs.empty()) continue;
+        const uint32_t burst_cnt = prs.front()->count;
+
+        uint64_t exp_tot = 0, recv_tot = 0, corrupt_tot = 0, echo_tot = 0;
+        uint64_t ov_ev = 0, ov_sk = 0, bp_sum = 0, db_sum = 0, max_occ = 0;
+        uint64_t rest_cpu_us_sum = 0, rest_samples = 0;
+        uint64_t pss_sum = 0, pss_cnt = 0;
+        std::vector<double> pub_ms_vec, sub_ms_vec;
+        LatencyHistogram pooled, wake_hist;
+        bool cycles_ok = prs.size() == static_cast<size_t>(cfg.cycles);
+        const bool is_strict = (cfg.strict_max_burst == 0) || (burst_cnt <= cfg.strict_max_burst);
+
+        for (const PubRunRecord* pr : prs) {
+            exp_tot += static_cast<uint64_t>(pr->count) * static_cast<uint64_t>(cfg.subs);
+            bp_sum  += pr->bp_waits;
+            db_sum  += pr->doorbells;
+            if (pr->max_occ > max_occ) max_occ = pr->max_occ;
+
+            const double p_ms = static_cast<double>(pr->t1_ns - pr->t0_ns) / 1e6;
+            pub_ms_vec.push_back(p_ms);
+
+            uint64_t max_sub_last_ns = 0;
+            uint64_t cycle_recv = 0, cycle_dup = 0, cycle_corrupt = 0, cycle_echo = 0, cycle_ov = 0, cycle_sk = 0;
+            bool cycle_counts_ok = true;
+            LatencyHistogram cycle_hist;
+            auto it = sub_by_run.find(pr->run_id);
+            if (it != sub_by_run.end()) {
+                for (const LatencySummary* r : it->second) {
+                    cycle_recv += r->received_count;
+                    cycle_dup += r->dup_count;
+                    cycle_corrupt += r->corrupt_count;
+                    cycle_echo += r->self_echo_count;
+                    cycle_ov += r->overrun_events;
+                    cycle_sk += r->overrun_skipped;
+                    cycle_counts_ok = cycle_counts_ok && r->received_count == pr->count;
+                    cycle_hist.merge(r->hist);
+                    recv_tot    += r->received_count;
+                    corrupt_tot += r->corrupt_count;
+                    echo_tot    += r->self_echo_count;
+                    ov_ev       += r->overrun_events;
+                    ov_sk       += r->overrun_skipped;
+                    if (r->last_recv_ns > max_sub_last_ns) max_sub_last_ns = r->last_recv_ns;
+                    if (r->cold_wake_ns > 0) wake_hist.record_ns(r->cold_wake_ns);
+                    if (pr->run_id > 1) {
+                        rest_cpu_us_sum += r->rest_cpu_us;
+                        ++rest_samples;
+                    }
+                    if (r->pss_kb > 0) { pss_sum += r->pss_kb; ++pss_cnt; }
+                    pooled.merge(r->hist);
+                }
+            }
+            const double s_ms = (max_sub_last_ns > pr->t0_ns)
+                ? (static_cast<double>(max_sub_last_ns - pr->t0_ns) / 1e6) : p_ms;
+            sub_ms_vec.push_back(s_ms);
+            const uint64_t cycle_expected = static_cast<uint64_t>(pr->count) * static_cast<uint64_t>(cfg.subs);
+            const bool reports_ok = it != sub_by_run.end() && it->second.size() == static_cast<size_t>(cfg.subs);
+            const double gap_ms = prev_pub_end && pr->t0_ns >= prev_pub_end
+                ? static_cast<double>(pr->t0_ns - prev_pub_end) / 1e6 : 0.0;
+            const bool cycle_pass = reports_ok && cycle_corrupt == 0 && cycle_echo == 0 && cycle_dup == 0 &&
+                (prev_pub_end == 0 || gap_ms >= cfg.rest_ms) &&
+                (!is_strict || (cycle_counts_ok && cycle_recv == cycle_expected && cycle_ov == 0 && cycle_sk == 0));
+            cycles_ok = cycles_ok && cycle_pass;
+            prev_pub_end = pr->t1_ns;
+            std::cout << "PERF_JSON {\"test\":\"burst_run\",\"run_id\":" << pr->run_id
+                      << ",\"subs\":" << cfg.subs << ",\"burst_count\":" << pr->count
+                      << ",\"expected\":" << cycle_expected << ",\"received\":" << cycle_recv
+                      << ",\"loss\":" << (cycle_expected > cycle_recv ? cycle_expected - cycle_recv : 0)
+                      << ",\"duplicates\":" << cycle_dup << ",\"corrupt\":" << cycle_corrupt
+                      << ",\"self_echo\":" << cycle_echo << ",\"overrun_events\":" << cycle_ov
+                      << ",\"overrun_skipped\":" << cycle_sk << ",\"pub_ms\":" << p_ms
+                      << ",\"all_sub_ms\":" << s_ms << ",\"gap_ms\":" << gap_ms
+                      << ",\"avg_us\":" << cycle_hist.avg_us() << ",\"p99_us\":" << cycle_hist.percentile_us(0.99)
+                      << ",\"p999_us\":" << cycle_hist.percentile_us(0.999)
+                      << ",\"pass\":" << (cycle_pass ? "true" : "false") << "}\n";
+        }
+
+        auto vec_avg = [](const std::vector<double>& v) {
+            return v.empty() ? 0.0 : (std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size()));
+        };
+        auto vec_pct = [](std::vector<double> v, double p) {
+            if (v.empty()) return 0.0;
+            std::sort(v.begin(), v.end());
+            const size_t idx = std::min(v.size() - 1,
+                static_cast<size_t>(std::ceil(p * static_cast<double>(v.size())) - 1));
+            return v[idx];
+        };
+
+        const double pub_avg_ms  = vec_avg(pub_ms_vec);
+        const double sub_avg_ms  = vec_avg(sub_ms_vec);
+        const double sub_p95_ms  = vec_pct(sub_ms_vec, 0.95);
+        const double sub_max_ms  = vec_pct(sub_ms_vec, 1.00);
+        const double wake_p99_us = wake_hist.percentile_us(0.99);
+        const double occ_pct     = 100.0 * static_cast<double>(max_occ) / static_cast<double>(RING_SLOT_COUNT);
+        const double db_pct      = exp_tot ? (100.0 * static_cast<double>(db_sum) / static_cast<double>(exp_tot)) : 0.0;
+        const double rest_sec    = std::max(0.001, static_cast<double>(cfg.rest_ms) / 1000.0);
+        const double rest_cpu_per_proc_pct = rest_samples
+            ? (100.0 * (static_cast<double>(rest_cpu_us_sum) / (1e6 * static_cast<double>(rest_samples))) / rest_sec) : 0.0;
+        const uint64_t avg_pss   = pss_cnt ? (pss_sum / pss_cnt) : 0;
+        if (pss_first_kb == 0 && avg_pss > 0) pss_first_kb = avg_pss;
+        if (avg_pss > 0) pss_last_kb = avg_pss;
+
+        const uint64_t loss    = (exp_tot > recv_tot) ? (exp_tot - recv_tot) : 0;
+        const bool stage_pass = cycles_ok && (corrupt_tot == 0 && echo_tot == 0) &&
+                                 (!is_strict || (recv_tot == exp_tot && loss == 0 && ov_ev == 0 && ov_sk == 0));
+        if (!stage_pass) overall_pass = false;
+
+        std::ostringstream ratio, ov_s;
+        ratio << recv_tot << "/" << exp_tot;
+        ov_s  << ov_ev << "(" << ov_sk << ")";
+
+        std::cout << std::left
+                  << std::setw(7)  << burst_cnt
+                  << std::setw(18) << ratio.str()
+                  << std::setw(8)  << ov_s.str()
+                  << std::setw(7)  << bp_sum
+                  << std::fixed << std::setprecision(1)
+                  << std::setw(9)  << pub_avg_ms
+                  << std::setw(10) << sub_avg_ms
+                  << std::setw(10) << sub_p95_ms
+                  << std::setw(9)  << wake_p99_us
+                  << std::setw(8)  << pooled.percentile_us(0.99)
+                  << std::setw(9)  << pooled.percentile_us(0.999)
+                  << std::setw(7)  << occ_pct
+                  << std::setprecision(2) << std::setw(9) << rest_cpu_per_proc_pct
+                  << (stage_pass ? (is_strict ? "PASS" : "STRESS_OK") : "FAIL") << "\n";
+
+        std::cout << "PERF_JSON {\"test\":\"burst_cycle\",\"subs\":" << cfg.subs
+                  << ",\"size\":" << cfg.size
+                  << ",\"burst_count\":" << burst_cnt
+                  << ",\"cycles\":" << prs.size()
+                  << ",\"rest_ms\":" << cfg.rest_ms
+                  << ",\"coalesce_us\":" << cfg.coalesce_us
+                  << ",\"soft_bp_pct\":" << cfg.bp_soft_pct
+                  << ",\"expected\":" << exp_tot
+                  << ",\"received\":" << recv_tot
+                  << ",\"loss\":" << loss
+                  << ",\"corrupt\":" << corrupt_tot
+                  << ",\"self_echo\":" << echo_tot
+                  << ",\"overrun_events\":" << ov_ev
+                  << ",\"overrun_skipped\":" << ov_sk
+                  << ",\"bp_waits\":" << bp_sum
+                  << ",\"cycle_pub_ms_avg\":" << std::setprecision(2) << pub_avg_ms
+                  << ",\"cycle_all_sub_ms_avg\":" << std::setprecision(2) << sub_avg_ms
+                  << ",\"cycle_all_sub_ms_p95\":" << std::setprecision(2) << sub_p95_ms
+                  << ",\"cycle_all_sub_ms_max\":" << std::setprecision(2) << sub_max_ms
+                  << ",\"cold_wake_p99_us\":" << std::setprecision(1) << wake_p99_us
+                  << ",\"avg_us\":" << std::setprecision(2) << pooled.avg_us()
+                  << ",\"p99_us\":" << std::setprecision(2) << pooled.percentile_us(0.99)
+                  << ",\"p999_us\":" << std::setprecision(2) << pooled.percentile_us(0.999)
+                  << ",\"doorbell_pct\":" << std::setprecision(3) << db_pct
+                  << ",\"max_ring_occ_pct\":" << std::setprecision(2) << occ_pct
+                  << ",\"rest_idle_cpu_per_proc_pct\":" << std::setprecision(3) << rest_cpu_per_proc_pct
+                  << ",\"avg_sub_pss_kb\":" << avg_pss
+                  << ",\"strict_gate\":" << (is_strict ? "true" : "false")
+                  << ",\"pass\":" << (stage_pass ? "true" : "false") << "}\n";
+    }
+
+    std::cout << std::string(126, '-') << "\n"
+              << "PSS Drift     : FirstStageAvg=" << pss_first_kb << "KB -> LastStageAvg=" << pss_last_kb
+              << "KB | HostRSS=" << host_st.rss_kb << "KB | Overall=" << (overall_pass ? "[PASS]" : "[FAIL]") << "\n\n";
+
+    ShmMapping::unlink_posix_if_needed(cfg.domain_id);
+    PeerRegistry::unlink_posix(cfg.domain_id);
+    return overall_pass ? 0 : 1;
+}
+
+// ============================================================================
+// [시험 2] 혼재 통합 시험 (--role mixed)
 // ============================================================================
 int run_mixed_suite(const Config& cfg) {
     ShmMapping::unlink_posix_if_needed(cfg.domain_id);
@@ -2209,7 +3089,7 @@ int run_mixed_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_mixed_tmp_";
 #else
-        "/tmp/shm_mixed_tmp_";
+        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_mixed_tmp_";
 #endif
     const std::string dom_s   = std::to_string(cfg.domain_id);
     const uint32_t total_rate = (cfg.rate > 0) ? cfg.rate : 10000;
@@ -2220,7 +3100,7 @@ int run_mixed_suite(const Config& cfg) {
               << " [TEST 2] Mixed Workload Test (High-Freq Varied-Size SHM + Low-Freq UDP + 0-msg/s Idle Apps)\n"
               << "  High-Freq SHM : " << cfg.hf_pubs << " Pubs (" << per_hf_pub << " msg/s each, 64..1900B mixed) -> "
               << cfg.hf_subs << " Subs (Coalesce=" << cfg.coalesce_us << "us)\n"
-              << "  Low-Freq  UDP : 1 Pub (5 msg/s, 64..1400B) -> " << cfg.lf_subs << " Subs\n"
+              << "  Low-Freq  UDP : 1 Pub (5 msg/s, 256B) -> " << cfg.lf_subs << " Subs\n"
               << "  Idle Apps UDP : " << cfg.idle_subs << " Subs (0 msg/s during storm, 1 sporadic msg at end)\n"
               << "  Duration      : " << cfg.duration_s << "s\n"
               << "==========================================================================================================\n"
@@ -2228,7 +3108,6 @@ int run_mixed_suite(const Config& cfg) {
 
     const uint64_t wall_t0 = steady_now_ns();
 
-    // 1) Host 최우선 실행
     std::string host_sf = base_tmp + dom_s + "_host.txt";
     std::remove(host_sf.c_str());
     ChildProc host = spawn_self(cfg.exe_path,
@@ -2237,7 +3116,6 @@ int run_mixed_suite(const Config& cfg) {
         "host", host_sf);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    // 2) 3종 구독자 프로세스 기동 + Barrier 대기
     std::vector<ChildProc> hf_subs, lf_subs, idle_subs;
     for (int i = 0; i < cfg.hf_subs; ++i) {
         std::string sf = base_tmp + dom_s + "_hf_sub_" + std::to_string(i) + ".txt";
@@ -2267,7 +3145,6 @@ int run_mixed_suite(const Config& cfg) {
     const uint32_t total_expected_subs = static_cast<uint32_t>(cfg.hf_subs + cfg.lf_subs + cfg.idle_subs);
     wait_for_ready_subs_barrier(cfg.domain_id, total_expected_subs, 15000);
 
-    // 3) 고빈도 가변 크기 SHM 발행자들 + 저빈도 UDP 발행자 동시 기동
     std::vector<ChildProc> hf_pubs;
     for (int i = 0; i < cfg.hf_pubs; ++i) {
         std::string sf = base_tmp + dom_s + "_hf_pub_" + std::to_string(i) + ".txt";
@@ -2278,6 +3155,7 @@ int run_mixed_suite(const Config& cfg) {
              "--rate", std::to_string(per_hf_pub),
              "--coalesce-us", std::to_string(cfg.coalesce_us),
              "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
+             "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
              "--duration", std::to_string(cfg.duration_s),
              "--warmup-ms", "50", "--quiet", "--stats-file", sf},
             "hf_pub", sf));
@@ -2292,11 +3170,9 @@ int run_mixed_suite(const Config& cfg) {
          "--rate", "5", "--warmup-ms", "50", "--quiet", "--stats-file", lf_pub_sf},
         "lf_pub", lf_pub_sf);
 
-    // 4) 고빈도·저빈도 트래픽 완료 대기 (이 시간 동안 idle_subs는 0 msg/s 수면 유지!)
     wait_children_parallel(hf_pubs, static_cast<uint32_t>((cfg.duration_s + 15) * 1000));
     wait_child(lf_pub, 15000);
 
-    // 5) 고빈도 링 폭주가 끝난 직후, 초당 0건 유휴 앱들에게 단발 메시지 1건 발행 (거짓 오버런 0 검증)
     std::string idle_pub_sf = base_tmp + dom_s + "_idle_pub.txt";
     std::remove(idle_pub_sf.c_str());
     ChildProc idle_pub = spawn_self(cfg.exe_path,
@@ -2307,7 +3183,6 @@ int run_mixed_suite(const Config& cfg) {
     wait_child(idle_pub, 5000);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-    // 6) 전체 정상 종료 (병렬)
     std::vector<ChildProc> all_subs;
     all_subs.insert(all_subs.end(), hf_subs.begin(), hf_subs.end());
     all_subs.insert(all_subs.end(), lf_subs.begin(), lf_subs.end());
@@ -2315,7 +3190,6 @@ int run_mixed_suite(const Config& cfg) {
     signal_domain_stop_and_wait(cfg.domain_id, all_subs, &host, 3000);
     const double wall_sec = std::max(1e-6, static_cast<double>(steady_now_ns() - wall_t0) / 1e9);
 
-    // 7) 3개 그룹별 결과 검증
     uint64_t hf_pub_total = 0, hf_db_total = 0, hf_bp_total = 0;
     uint64_t total_cpu_us = 0, idle_cpu_us = 0;
     ParsedStats host_st = load_stats_file(host_sf);
@@ -2389,10 +3263,12 @@ int run_mixed_suite(const Config& cfg) {
 
     std::cout << "PERF_JSON {\"test\":\"mixed\",\"hf_subs\":" << cfg.hf_subs
               << ",\"lf_subs\":" << cfg.lf_subs << ",\"idle_subs\":" << cfg.idle_subs
+              << ",\"duration_s\":" << cfg.duration_s
               << ",\"hf_recv\":" << hf_recv << ",\"hf_expected\":" << hf_expected
               << ",\"lf_recv\":" << lf_recv << ",\"lf_expected\":" << lf_expected
               << ",\"idle_recv\":" << idle_recv << ",\"idle_expected\":" << idle_expected
               << ",\"hf_ov\":" << hf_ov << ",\"idle_ov\":" << idle_ov
+              << ",\"bp_waits\":" << hf_bp_total
               << ",\"doorbell_pct\":" << std::setprecision(3) << db_pct
               << ",\"idle_cpu_pct\":" << std::setprecision(2) << idle_cpu_pct
               << ",\"total_cpu_pct\":" << std::setprecision(2) << total_cpu_pct
@@ -2414,7 +3290,7 @@ int run_chaos_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_chaos_tmp_";
 #else
-        "/tmp/shm_chaos_tmp_";
+        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_chaos_tmp_";
 #endif
     const std::string dom_s  = std::to_string(cfg.domain_id);
     const uint32_t pub_rate  = (cfg.rate > 0) ? cfg.rate : 1500;
@@ -2527,7 +3403,6 @@ int run_chaos_suite(const Config& cfg) {
 
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    // 생존 프로세스 전원 일괄 정상 종료 (Windows에서도 고속 종료!)
     std::vector<ChildProc> all_children;
     all_children.insert(all_children.end(), pubs.begin(), pubs.end());
     all_children.insert(all_children.end(), subs.begin(), subs.end());
@@ -2603,7 +3478,7 @@ int run_idle_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_idle_tmp_";
 #else
-        "/tmp/shm_idle_tmp_";
+        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_idle_tmp_";
 #endif
     const std::string dom_s = std::to_string(cfg.domain_id);
     const int dur_sec = std::max(2, cfg.duration_s);
@@ -2653,7 +3528,6 @@ int run_idle_suite(const Config& cfg) {
 
     const double total_cpu_pct = 100.0 * (static_cast<double>(total_cpu_us) / 1e6) / wall_sec;
     const double per_proc_pct  = total_cpu_pct / static_cast<double>(cfg.subs + 1);
-    // 프로세스 기동/종료 오버헤드를 포함해 프로세스당 평균 CPU < 1.0% (실제 유휴 중 ~0.0%) 확인
     const bool pass = (per_proc_pct < 1.0);
 
     std::cout << "  Idle Wall     : " << std::fixed << std::setprecision(2) << wall_sec << "s\n"
@@ -2679,33 +3553,27 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, signal_handler);
 
     Config cfg = parse_args(argc, argv);
-    if (cfg.role == "agent")  return run_host(cfg);
-    if (cfg.role == "sub")    return run_sub(cfg);
-    if (cfg.role == "pub")    return run_pub(cfg, /*continuous_mode=*/false);
-    if (cfg.role == "pubsub") return run_pub(cfg, /*continuous_mode=*/true);
-    if (cfg.role == "bench") {
-        if (cfg.sustained_seconds != 0 || cfg.burst_repeats != 0) {
-            if (cfg.sizes.size() != 1 || cfg.via_async_queue || cfg.subs < 1 || cfg.subs > 100 ||
-                cfg.sustained_seconds < 0 || cfg.sustained_seconds > 10 ||
-                cfg.burst_repeats < 0 || cfg.burst_repeats > 10 ||
-                (cfg.sustained_seconds > 0 && (cfg.rate == 0 || cfg.rate > 60000 || cfg.burst_repeats != 0)) ||
-                (cfg.burst_repeats > 0 && (cfg.rate != 0 || cfg.counts.size() != 1 ||
-                    cfg.counts.front() == 0 || cfg.counts.front() > 60000))) {
-                std::cerr << "Invalid extended benchmark arguments\n";
-                return 1;
-            }
-            if (cfg.sustained_seconds > 0) {
-                cfg.counts = {cfg.rate * static_cast<uint32_t>(cfg.sustained_seconds)};
-            } else {
-                const uint32_t count = cfg.counts.front();
-                cfg.counts.assign(static_cast<size_t>(cfg.burst_repeats), count);
-            }
-        }
-        return run_bench_suite(cfg);
+    if ((cfg.role == "sustained" || cfg.role == "burst-cycle") &&
+        (cfg.subs < 1 || cfg.subs > 100 || cfg.stage_sec < 1 || cfg.stage_sec > 60 ||
+         cfg.rounds < 1 || cfg.rounds > 10 || cfg.cycles < 1 || cfg.cycles > 10 ||
+         cfg.rest_ms < 0 || cfg.rates.empty() || cfg.counts.empty() ||
+         std::any_of(cfg.rates.begin(), cfg.rates.end(), [](uint32_t n) { return n == 0 || n > 60000; }) ||
+         std::any_of(cfg.counts.begin(), cfg.counts.end(), [](uint32_t n) { return n == 0 || n > 60000; }))) {
+        std::cerr << "Invalid sustained/burst-cycle arguments\n";
+        return 1;
     }
-    if (cfg.role == "mixed")  return run_mixed_suite(cfg);
-    if (cfg.role == "chaos")  return run_chaos_suite(cfg);
-    if (cfg.role == "idle")   return run_idle_suite(cfg);
+    if (cfg.role == "agent")           return run_host(cfg);
+    if (cfg.role == "sub")             return run_sub(cfg);
+    if (cfg.role == "pub")             return run_pub(cfg, /*continuous_mode=*/false);
+    if (cfg.role == "pubsub")          return run_pub(cfg, /*continuous_mode=*/true);
+    if (cfg.role == "pub-sustained")   return run_pub_sustained_worker(cfg);
+    if (cfg.role == "pub-burst-cycle") return run_pub_burst_cycle_worker(cfg);
+    if (cfg.role == "bench")           return run_bench_suite(cfg);
+    if (cfg.role == "mixed")           return run_mixed_suite(cfg);
+    if (cfg.role == "chaos")           return run_chaos_suite(cfg);
+    if (cfg.role == "idle")            return run_idle_suite(cfg);
+    if (cfg.role == "sustained")       return run_sustained_suite(cfg);
+    if (cfg.role == "burst-cycle")     return run_burst_cycle_suite(cfg);
 
     print_usage(argv[0]);
     return 1;

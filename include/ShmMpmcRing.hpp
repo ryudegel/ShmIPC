@@ -289,6 +289,10 @@ private:
 // ============================================================================
 // 공유 메모리 레이아웃 (포인터리스 · 64B 캐시라인 정렬 · C++17 Atomic Seqlock)
 // ============================================================================
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
 struct alignas(64) SubscriberSlot {
     std::atomic<uint32_t> active;           // 0: 빈 슬롯, 1: 활성
     std::atomic<uint32_t> pid;              // 좀비 회수용 OS PID
@@ -339,6 +343,9 @@ struct MpmcRingRegion {
     alignas(64) SubscriberSlot subs[MAX_SUBSCRIBERS];
     alignas(64) RingSlot       slots[RING_SLOT_COUNT];
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 // ============================================================================
 // 크로스플랫폼 순수 RAM 공유 메모리 래퍼 (Boost.Interprocess 우선, 미설치 시 OS 네이티브)
@@ -505,10 +512,12 @@ struct SubSlotRef {
 
 struct BackpressureConfig {
     bool     enabled            = true;
-    uint32_t high_watermark_pct = 80;   // 링 80% 도달 시에만 느린 활성 구독자 대기
+    uint32_t soft_watermark_pct = 25;   // Burst Tail 완화용 1차 소프트 페이싱 (0=비활성, 기존 80% 단일 동작)
+    uint32_t high_watermark_pct = 80;   // 링 80% Hard HWM (무손실 안전망 유지)
     uint32_t max_wait_us        = 5000; // 발행자 최대 대기 상한 (5ms)
     uint32_t stale_grace_ms     = 300;  // 300ms 이상 무응답/사망 앱은 자동 격리
-    uint32_t backoff_sleep_us   = 500;  // Busy-spin 금지: OS 수면 양보로 저CPU 유지
+    uint32_t soft_backoff_us    = 50;   // Soft 구간 경량 양보 (OS 스케줄러 양보)
+    uint32_t backoff_sleep_us   = 500;  // Hard(80%) 구간 OS 수면 양보로 저CPU 유지
 };
 
 class ShmMpmcRingBus {

@@ -340,15 +340,20 @@ private:
     void applyTopicScopedBackpressure(uint64_t topicId, std::vector<RingPeerEntry>& peers) noexcept {
         const uint64_t head    = bus_.current_write_seq();
         const uint64_t high_wm = (static_cast<uint64_t>(RING_SLOT_COUNT) * bp_cfg_.high_watermark_pct) / 100ULL;
+        const uint64_t soft_wm = (bp_cfg_.soft_watermark_pct > 0 &&
+                                  bp_cfg_.soft_watermark_pct < bp_cfg_.high_watermark_pct)
+                                     ? ((static_cast<uint64_t>(RING_SLOT_COUNT) * bp_cfg_.soft_watermark_pct) / 100ULL)
+                                     : high_wm;
 
-        // Fast-path: 동일 토픽의 직전 안전 상한 미만이면 피어 스캔 0회 (주기 점유율 샘플링만 가끔 수행)
+        // Fast-path: 직전 안전 상한(soft_wm) 미만이면 피어 스캔 0회 (정속 25k/s 영향 0%)
         if (topicId == last_bp_topic_ && head < last_bp_safe_head_) {
             if ((head & 255ULL) != 0) return;
         }
 
-        const uint64_t stale_ns  = static_cast<uint64_t>(bp_cfg_.stale_grace_ms) * 1000000ULL;
-        const uint64_t start_ns  = steady_now_ns();
-        const uint64_t deadline  = start_ns + static_cast<uint64_t>(bp_cfg_.max_wait_us) * 1000ULL;
+        const uint64_t stale_ns = static_cast<uint64_t>(bp_cfg_.stale_grace_ms) * 1000000ULL;
+        const uint64_t start_ns = steady_now_ns();
+        const uint64_t deadline = start_ns + static_cast<uint64_t>(bp_cfg_.max_wait_us) * 1000ULL;
+        bool soft_paced_once    = false;
 
         while (true) {
             const uint64_t cur_head = bus_.current_write_seq();
@@ -368,11 +373,24 @@ private:
             updateMaxOccupancy(occ);
 
             last_bp_topic_     = topicId;
-            last_bp_safe_head_ = min_seq + high_wm;
+            last_bp_safe_head_ = min_seq + soft_wm;
 
-            if (occ < high_wm || now_ns >= deadline) {
+            if (occ < soft_wm || now_ns >= deadline) {
                 return;
             }
+            // Soft 구간(25%~80%): 발행 1건당 최대 1회 경량 양보로 Burst Tail Latency 사전 완화
+            if (occ < high_wm) {
+                if (soft_paced_once) return;
+                soft_paced_once = true;
+                backpressureWaits_.fetch_add(1, std::memory_order_relaxed);
+                if (bp_cfg_.soft_backoff_us > 0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(bp_cfg_.soft_backoff_us));
+                } else {
+                    std::this_thread::yield();
+                }
+                return;
+            }
+            // Hard 구간(>=80%): 기존 Bounded Backpressure 유지 (무손실 안전망)
             backpressureWaits_.fetch_add(1, std::memory_order_relaxed);
             std::this_thread::sleep_for(std::chrono::microseconds(bp_cfg_.backoff_sleep_us));
         }

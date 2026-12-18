@@ -28,6 +28,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+
 namespace shm_ipc {
 
 #if !defined(SHM_IPC_HAS_BOOST_LOCKFREE)
@@ -327,3 +332,7 @@ private:
     std::condition_variable                cv_;
     std::thread                            worker_;
 };
+
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif

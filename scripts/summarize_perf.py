@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Parse PERF_JSON lines from ShmIPC test logs and emit Markdown summary tables."""
+import json
+import sys
+from pathlib import Path
+
+
+def load_records(paths):
+    records = []
+    for p in paths:
+        path = Path(p)
+        if not path.exists():
+            continue
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if line.startswith("PERF_JSON "):
+                line = line[len("PERF_JSON "):]
+            if not line.startswith("{"):
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+def main():
+    args = sys.argv[1:]
+    title = "ShmIPC Performance & Verification Summary"
+    files = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--title" and i + 1 < len(args):
+            title = args[i + 1]
+            i += 2
+        else:
+            files.append(args[i])
+            i += 1
+
+    recs = load_records(files)
+    print(f"## {title}\n")
+    if not recs:
+        print("No `PERF_JSON` records found.")
+        return 0
+
+    bench = [r for r in recs if r.get("test") == "bench"]
+    sust = [r for r in recs if r.get("test") == "sustained"]
+    bcyc = [r for r in recs if r.get("test") == "burst_cycle"]
+    mixed = [r for r in recs if r.get("test") == "mixed"]
+    chaos = [r for r in recs if r.get("test") == "chaos"]
+    idle = [r for r in recs if r.get("test") == "idle"]
+
+    if bench:
+        print("### Bench / Coalescing / Burst / Isolation Results\n")
+        print("| Pubs | Subs(Slow) | Rate | Async | Coal(us) | SoftBP% | BPWaits | Recv/Expected | Loss | Ov(Sk) | Pub(ms) | AllSub(ms) | Avg(us) | P99(us) | P99.9(us) | DB% | Occ% | CPU% | PSS(KB) | Status |")
+        print("|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        for d in bench:
+            st = "PASS" if d.get("pass") else "FAIL"
+            subs_s = f"{d['subs']}({d.get('slow_subs', 0)})" if d.get("slow_subs", 0) else str(d["subs"])
+            print(
+                f"| {d.get('pubs', 1)} | {subs_s} | {d['rate']} | {str(d['async']).lower()} | {d['coalesce_us']} "
+                f"| {d.get('soft_bp_pct', 0)} | {d.get('bp_waits', 0)} | {d['received']}/{d['expected']} "
+                f"| {d['loss']} | {d['overrun_events']}({d['overrun_skipped']}) | {d['pub_ms']} | {d['all_sub_ms']} "
+                f"| {d['avg_us']} | {d['p99_us']} | {d['p999_us']} | {d['doorbell_pct']}% | {d['max_ring_occ_pct']}% "
+                f"| {d['total_cpu_pct']}% | {d['avg_sub_pss_kb']} | {st} |"
+            )
+        print()
+
+    if sust:
+        print("### Sustained Rate 13-Stage Continuous Test\n")
+        print("| Target(msg/s) | Achieved(msg/s) | Rate met | Subs | Stage(s) | Recv/Expected | Loss | Ov(Sk) | BPWaits | Avg(us) | P99(us) | P99.9(us) | 1sP99 Min/Max(us) | DB% | Occ% | CPU% | PSS(KB) | Gate | Status |")
+        print("|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---|---|")
+        for d in sust:
+            gate = "HARD" if d.get("strict_gate") else "STRESS"
+            st = "PASS" if d.get("pass") else "FAIL"
+            print(
+                f"| {d['target_rate']} | {d['achieved_rate']} | {d.get('rate_met', 'n/a')} | {d['subs']} | {d['stage_sec']} "
+                f"| {d['received']}/{d['expected']} | {d['loss']} | {d['overrun_events']}({d['overrun_skipped']}) "
+                f"| {d['bp_waits']} | {d['avg_us']} | {d['p99_us']} | {d['p999_us']} "
+                f"| {d['p99_1s_min_us']}/{d['p99_1s_max_us']} | {d['doorbell_pct']}% | {d['max_ring_occ_pct']}% "
+                f"| {d['total_cpu_pct']}% | {d['avg_sub_pss_kb']} | {gate} | {st} |"
+            )
+        print()
+
+    if bcyc:
+        print("### Periodic Burst + Rest Cycle 13-Stage Test\n")
+        print("| Burst | Cycles | Rest(ms) | Subs | Recv/Expected | Loss | Ov(Sk) | BPWaits | PubAvg(ms) | SubAvg(ms) | SubP95(ms) | WakeP99(us) | P99(us) | P99.9(us) | Occ% | RestCPU%(proc) | PSS(KB) | Gate | Status |")
+        print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
+        for d in bcyc:
+            gate = "HARD" if d.get("strict_gate") else "STRESS"
+            st = "PASS" if d.get("pass") else "FAIL"
+            print(
+                f"| {d['burst_count']} | {d['cycles']} | {d['rest_ms']} | {d['subs']} "
+                f"| {d['received']}/{d['expected']} | {d['loss']} | {d['overrun_events']}({d['overrun_skipped']}) "
+                f"| {d['bp_waits']} | {d['cycle_pub_ms_avg']} | {d['cycle_all_sub_ms_avg']} | {d['cycle_all_sub_ms_p95']} "
+                f"| {d['cold_wake_p99_us']} | {d['p99_us']} | {d['p999_us']} | {d['max_ring_occ_pct']}% "
+                f"| {d['rest_idle_cpu_per_proc_pct']}% | {d['avg_sub_pss_kb']} | {gate} | {st} |"
+            )
+        print()
+
+    if mixed or chaos or idle:
+        print("### Mixed / Chaos / Idle Verification\n")
+        print("| Test | Details | CPU / Idle | Integrity | Status |")
+        print("|---|---|---|---|---|")
+        for d in mixed:
+            st = "PASS" if d.get("pass") else "FAIL"
+            det = f"HF:{d['hf_subs']}({d['hf_recv']}/{d['hf_expected']}), LF:{d['lf_subs']}({d['lf_recv']}/{d['lf_expected']}), Idle:{d['idle_subs']}({d['idle_recv']}/{d['idle_expected']}), dur={d.get('duration_s',0)}s"
+            cpu = f"Total {d['total_cpu_pct']}% / IdleGroup {d['idle_cpu_pct']}% / DB {d['doorbell_pct']}%"
+            integ = f"HF_Ov={d['hf_ov']}, Idle_Ov={d['idle_ov']}, BP={d.get('bp_waits',0)}"
+            print(f"| mixed | {det} | {cpu} | {integ} | {st} |")
+        for d in chaos:
+            st = "PASS" if d.get("pass") else "FAIL"
+            det = f"SurvivingSubs {d['surviving_subs_ok']}/{d['surviving_subs']}, Dynamic+Subs {d['dynamic_subs_ok']}/{d['dynamic_subs']}, HostRecv={d['host_recv']}"
+            integ = f"corrupt={d['corrupt']}, self_echo={d['self_echo']}"
+            print(f"| chaos | {det} | - | {integ} | {st} |")
+        for d in idle:
+            st = "PASS" if d.get("pass") else "FAIL"
+            det = f"{d['subs']} Subs + 1 Host, wall={d['wall_s']}s"
+            cpu = f"Total {d['total_cpu_pct']}% ({d['per_proc_cpu_pct']}%/proc)"
+            print(f"| idle | {det} | {cpu} | 0 traffic | {st} |")
+        print()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
