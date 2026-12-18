@@ -512,10 +512,11 @@ struct SubSlotRef {
 
 struct BackpressureConfig {
     bool     enabled            = true;
-    uint32_t soft_watermark_pct = 25;   // Burst Tail 완화용 1차 소프트 페이싱 (0=비활성, 기존 80% 단일 동작)
+    uint32_t soft_watermark_pct = 35;   // Burst Tail 완화용 1차 소프트 페이싱 (0=비활성, Run 50229705310 기반 25->35% 조정)
     uint32_t high_watermark_pct = 80;   // 링 80% Hard HWM (무손실 안전망 유지)
     uint32_t max_wait_us        = 5000; // 발행자 최대 대기 상한 (5ms)
-    uint32_t stale_grace_ms     = 300;  // 300ms 이상 무응답/사망 앱은 자동 격리
+    uint32_t stale_grace_ms     = 300;  // Hard 80% 기준 300ms 이상 무응답/사망 앱 자동 격리 (불변)
+    uint32_t soft_stale_grace_ms = 0;   // Soft 구간 전용 격리 유예(ms, 0=stale_grace_ms 동일 사용)
     uint32_t soft_backoff_us    = 50;   // Soft 구간 경량 양보 (OS 스케줄러 양보)
     uint32_t backoff_sleep_us   = 500;  // Hard(80%) 구간 OS 수면 양보로 저CPU 유지
 };

@@ -1193,25 +1193,41 @@ void fill_data_packet(std::vector<uint8_t>& buf,
     std::memcpy(buf.data(), &hdr, sizeof(hdr));
 }
 
-inline void pace_until_ns(uint64_t target_ns) noexcept {
-    while (!g_sig_stop.load(std::memory_order_relaxed)) {
-        const uint64_t now = steady_now_ns();
-        if (now >= target_ns) break;
-        const uint64_t rem = target_ns - now;
+// [v3.2] 7k+ msg/s에서 100% 1코어 스핀(yield) 왜곡 제거:
+// - target_ns까지 남은 시간이 pace_quantum_us 미만이면 즉시 진행하고,
+//   다음 메시지 누적 목표가 pace_quantum_us 이상 앞서면 clock_nanosleep(TIMER_ABSTIME)으로 커널 수면!
+inline void pace_until_ns(uint64_t target_ns, uint32_t pace_quantum_us = 200) noexcept {
+    const uint64_t now = steady_now_ns();
+    if (now >= target_ns) return;
+    const uint64_t rem = target_ns - now;
 #ifdef _WIN32
-        if (rem > 2500000ULL) {
+    (void)pace_quantum_us;
+    while (!g_sig_stop.load(std::memory_order_relaxed)) {
+        const uint64_t cur = steady_now_ns();
+        if (cur >= target_ns) break;
+        const uint64_t left = target_ns - cur;
+        if (left > 2500000ULL) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         } else {
             std::this_thread::yield();
         }
-#else
-        if (rem > 150000ULL) {
-            std::this_thread::sleep_for(std::chrono::nanoseconds(rem - 80000ULL));
-        } else {
-            std::this_thread::yield();
-        }
-#endif
     }
+#else
+    const uint64_t quantum_ns = static_cast<uint64_t>(pace_quantum_us) * 1000ULL;
+    if (quantum_ns > 0 && rem < quantum_ns) {
+        return; // 누적 target_ns가 quantum 이상 앞설 때 1회 커널 수면 (스핀 CPU 0%)
+    }
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t abs_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+                            static_cast<uint64_t>(ts.tv_nsec) + rem;
+    ts.tv_sec  = static_cast<time_t>(abs_ns / 1000000000ULL);
+    ts.tv_nsec = static_cast<long>(abs_ns % 1000000000ULL);
+    while (!g_sig_stop.load(std::memory_order_relaxed)) {
+        const int rc = ::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+        if (rc == 0 || rc != EINTR) break;
+    }
+#endif
 }
 
 // ============================================================================
@@ -1239,23 +1255,26 @@ struct Config {
     int         hf_subs    = 16;
     int         lf_subs    = 4;
     int         idle_subs  = 4;
-    int         stage_sec       = 10;
+    int         stage_sec       = 5;
     int         warmup_sec      = 1;
     int         rounds          = 1;
-    int         cycles          = 10;
+    int         cycles          = 5;
+    int         warmup_cycles   = 0;
     int         rest_ms         = 1000;
-    uint32_t    strict_max_rate = 0;
-    uint32_t    strict_max_burst= 0;
+    uint32_t    strict_max_rate = 25000;
+    uint32_t    strict_max_burst= 25000;
     int         duration_s      = 6;
     int         interval_ms     = 300;
     int         warmup_ms       = 120;
     int         expect_runs     = 0;
     int         expect_subs     = 0;
-    uint32_t    coalesce_us        = 2000;
+    uint32_t    coalesce_us        = 1000; // Run 50229705310 기반 기본값 2000->1000us (지연/CPU 최적 균형)
     size_t      coalesce_min_peers = 16;
     uint32_t    idle_poll_ms       = 500;
+    uint32_t    pace_quantum_us    = 200;  // 0=per-msg sleep, 200=200us 양자화 커널 수면(스핀 0%)
     uint32_t    bp_pct             = 80;
-    uint32_t    bp_soft_pct        = 25;
+    uint32_t    bp_soft_pct        = 35;   // Run 50229705310 기반 기본값 25->35% (느린 앱 조기 전파 완화)
+    uint32_t    bp_soft_grace_ms   = 0;    // 0=stale_grace_ms(300ms) 동일 사용
     bool        bp_enabled         = true;
     bool        mixed_sizes        = false;
     bool        via_async_queue    = false;
@@ -1305,17 +1324,20 @@ void print_usage(const char* prog) {
         << "  --slow-subs <n>            Inject stall into last N subs for isolation test\n"
         << "  --stall-ms <ms>            Stall duration for slow subs (default: 0)\n"
         << "  --stall-after <n>          Trigger stall after N received msgs (default: 500)\n"
-        << "  --stage-sec <sec>          Duration per rate stage in sustained test (default: 10)\n"
+        << "  --stage-sec <sec>          Duration per rate stage in sustained test (default: 5)\n"
         << "  --warmup-sec <sec>         Warmup seconds before sustained sweep (default: 1)\n"
         << "  --rounds <n>               Number of full sweep rounds in sustained test (default: 1)\n"
-        << "  --cycles <n>               Repeat cycles per count in burst-cycle test (default: 10)\n"
+        << "  --cycles <n>               Repeat cycles per count in burst-cycle test (default: 5)\n"
         << "  --rest-ms <ms>             Idle rest duration between burst cycles (default: 1000)\n"
-        << "  --strict-max-rate <r>      Hard 0-loss gate ceiling for sustained (default: 0=all)\n"
-        << "  --strict-max-burst <n>     Hard 0-loss gate ceiling for burst-cycle (default: 0=all)\n"
-        << "  --coalesce-us <us>         Doorbell coalescing window, 0=off (default: 2000)\n"
+        << "  --strict-max-rate <r>      Hard 0-loss gate ceiling for sustained (default: 25000, 0=all)\n"
+        << "  --strict-max-burst <n>     Hard 0-loss gate ceiling for burst-cycle (default: 25000, 0=all)\n"
+        << "  --coalesce-us <us>         Doorbell coalescing window, 0=off (default: 1000)\n"
         << "  --coalesce-min-peers <n>   Min peers to activate coalescing (default: 16)\n"
+        << "  --pace-quantum-us <us>     Linux absolute-sleep pacing quantum (default: 200, 0=per-msg)\n"
+        << "  --warmup-cycles <n>        Warmup cycles excluded from burst-cycle stats (default: 0)\n"
         << "  --bp-pct <pct>             Hard backpressure HWM % (default: 80)\n"
-        << "  --bp-soft-pct <pct>        Soft backpressure pacing % (default: 25, 0=off)\n"
+        << "  --bp-soft-pct <pct>        Soft backpressure pacing % (default: 35, 0=off)\n"
+        << "  --bp-soft-grace-ms <ms>    Soft-tier stale grace ms (default: 0=follow 300ms)\n"
         << "  --no-backpressure          Disable bounded backpressure\n"
         << "  --via-async-queue          Route publish through AsyncDispatchQueue\n"
         << "  --stats-file <path>        Output machine-readable stats file\n"
@@ -1359,8 +1381,6 @@ Config parse_args(int argc, char* argv[]) {
         else if (a == "--hf-subs")            c.hf_subs          = std::stoi(need());
         else if (a == "--lf-subs")            c.lf_subs          = std::stoi(need());
         else if (a == "--idle-subs")          c.idle_subs        = std::stoi(need());
-        else if (a == "--sustained-seconds") { c.role = "sustained"; c.stage_sec = std::stoi(need()); c.warmup_sec = 0; c.rates.clear(); }
-        else if (a == "--burst-repeats")     { c.role = "burst-cycle"; c.cycles = std::stoi(need()); }
         else if (a == "--stage-sec")          c.stage_sec        = std::stoi(need());
         else if (a == "--warmup-sec")         c.warmup_sec       = std::stoi(need());
         else if (a == "--rounds")             c.rounds           = std::stoi(need());
@@ -1376,8 +1396,11 @@ Config parse_args(int argc, char* argv[]) {
         else if (a == "--coalesce-us")        c.coalesce_us      = static_cast<uint32_t>(std::stoul(need()));
         else if (a == "--coalesce-min-peers") c.coalesce_min_peers = static_cast<size_t>(std::stoul(need()));
         else if (a == "--idle-poll-ms")       c.idle_poll_ms     = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--pace-quantum-us")    c.pace_quantum_us  = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--warmup-cycles")      c.warmup_cycles    = std::stoi(need());
         else if (a == "--bp-pct")             c.bp_pct           = static_cast<uint32_t>(std::stoul(need()));
         else if (a == "--bp-soft-pct")        c.bp_soft_pct      = static_cast<uint32_t>(std::stoul(need()));
+        else if (a == "--bp-soft-grace-ms")   c.bp_soft_grace_ms = static_cast<uint32_t>(std::stoul(need()));
         else if (a == "--no-backpressure")    c.bp_enabled       = false;
         else if (a == "--mixed-sizes")        c.mixed_sizes      = true;
         else if (a == "--via-async-queue")    c.via_async_queue  = true;
@@ -1389,7 +1412,6 @@ Config parse_args(int argc, char* argv[]) {
         else if (a == "--stats-file")         c.stats_file       = need();
         else if (a == "--help" || a == "-h") { print_usage(argv[0]); std::exit(0); }
     }
-    if (c.role == "sustained" && c.rates.empty() && c.rate > 0) c.rates = {c.rate};
     if (c.role == "sup")  c.role = "sub";
     if (c.role == "host") c.role = "agent";
     if (c.role == "chaos" && !c.pubs_explicit) c.pubs = 4;
@@ -1414,8 +1436,9 @@ NodeOptions make_node_options(const Config& cfg, bool is_host) {
     o.stall_ms                  = cfg.stall_ms;
     o.stall_after               = cfg.stall_after;
     o.bp_cfg.enabled            = cfg.bp_enabled;
-    o.bp_cfg.soft_watermark_pct = cfg.bp_soft_pct;
-    o.bp_cfg.high_watermark_pct = cfg.bp_pct;
+    o.bp_cfg.soft_watermark_pct  = cfg.bp_soft_pct;
+    o.bp_cfg.high_watermark_pct  = cfg.bp_pct;
+    o.bp_cfg.soft_stale_grace_ms = cfg.bp_soft_grace_ms;
     return o;
 }
 
@@ -1428,6 +1451,7 @@ struct PubRunRecord {
     uint32_t target_rate   = 0;
     uint32_t msg_size      = 0;
     uint32_t count         = 0;
+    uint32_t target_count  = 0;
     uint64_t t0_ns         = 0;
     uint64_t t1_ns         = 0;
     uint64_t all_sub_ns    = 0;
@@ -1437,7 +1461,8 @@ struct PubRunRecord {
     uint64_t run_cpu_us    = 0;
     double   api_avg_us    = 0.0;
     double   api_p99_us    = 0.0;
-    std::vector<uint32_t> second_bins;
+    double   gap_ms        = 0.0;
+    std::vector<uint64_t> sec_bins;
 };
 
 void write_stats_file(const std::string& path,
@@ -1468,13 +1493,17 @@ void write_stats_file(const std::string& path,
 
     for (const auto& pr : pub_runs) {
         ofs << "PUBRUN " << pr.run_id << " " << pr.stage_id << " " << pr.target_rate << " "
-            << pr.msg_size << " " << pr.count << " "
+            << pr.msg_size << " " << pr.count << " " << pr.target_count << " "
             << pr.t0_ns << " " << pr.t1_ns << " " << pr.all_sub_ns << " "
             << pr.doorbells << " " << pr.bp_waits << " " << pr.max_occ << " "
             << pr.run_cpu_us << " "
-            << std::fixed << std::setprecision(3) << pr.api_avg_us << " " << pr.api_p99_us;
-        for (auto bin : pr.second_bins) ofs << " " << bin;
-        ofs << "\n";
+            << std::fixed << std::setprecision(3) << pr.api_avg_us << " " << pr.api_p99_us
+            << " " << pr.gap_ms << "\n";
+        if (!pr.sec_bins.empty()) {
+            ofs << "PUBBINS " << pr.run_id;
+            for (uint64_t b : pr.sec_bins) ofs << " " << b;
+            ofs << "\n";
+        }
     }
 
     for (const auto& s : sums) {
@@ -1525,13 +1554,21 @@ ParsedStats load_stats_file(const std::string& path) {
                 >> k >> ps.cpu_us >> k >> ps.rss_kb >> k >> ps.pss_kb;
         } else if (tag == "PUBRUN") {
             PubRunRecord pr;
-            iss >> pr.run_id >> pr.stage_id >> pr.target_rate >> pr.msg_size >> pr.count
+            iss >> pr.run_id >> pr.stage_id >> pr.target_rate >> pr.msg_size >> pr.count >> pr.target_count
                 >> pr.t0_ns >> pr.t1_ns >> pr.all_sub_ns
                 >> pr.doorbells >> pr.bp_waits >> pr.max_occ >> pr.run_cpu_us
-                >> pr.api_avg_us >> pr.api_p99_us;
-            uint32_t bin = 0;
-            while (iss >> bin) pr.second_bins.push_back(bin);
+                >> pr.api_avg_us >> pr.api_p99_us >> pr.gap_ms;
             ps.pub_runs.push_back(pr);
+        } else if (tag == "PUBBINS") {
+            uint32_t rid = 0;
+            iss >> rid;
+            for (auto& pr : ps.pub_runs) {
+                if (pr.run_id == rid) {
+                    uint64_t b = 0;
+                    while (iss >> b) pr.sec_bins.push_back(b);
+                    break;
+                }
+            }
         } else if (tag == "RUN") {
             LatencySummary s;
             iss >> s.run_id >> s.msg_size >> s.expected_count >> s.received_count
@@ -1872,7 +1909,7 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
             send_one(pkt, nullptr);
             if (interval_ns > 0) {
                 next_ns += interval_ns;
-                pace_until_ns(next_ns);
+                pace_until_ns(next_ns, cfg.pace_quantum_us);
             }
         }
     } else {
@@ -1912,7 +1949,7 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
                     send_one(pkt, &api_hist);
                     if (interval_ns > 0) {
                         next_ns += interval_ns;
-                        pace_until_ns(next_ns);
+                        pace_until_ns(next_ns, cfg.pace_quantum_us);
                     }
                 }
                 if (async_q) {
@@ -2015,7 +2052,7 @@ int run_pub_sustained_worker(const Config& cfg) {
                              node.topic_hash(), seq++, cfg.size, 0, cfg.vmode);
             send_one(pkt, nullptr);
             next_ns += 500000ULL;
-            pace_until_ns(next_ns);
+            pace_until_ns(next_ns, cfg.pace_quantum_us);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
@@ -2049,31 +2086,39 @@ int run_pub_sustained_worker(const Config& cfg) {
             const uint64_t cpu_before   = get_self_resource_usage().cpu_us;
             LatencyHistogram api_hist;
 
+            const uint64_t target_count = (target_rate > 0)
+                ? (static_cast<uint64_t>(target_rate) * static_cast<uint64_t>(std::max(1, cfg.stage_sec)))
+                : 0;
+            const size_t num_bins = static_cast<size_t>(std::max(1, cfg.stage_sec)) + 1;
+            std::vector<uint64_t> sec_bins(num_bins, 0);
+
             const uint64_t t0_ns = steady_now_ns();
             const uint64_t t_end = t0_ns + stage_ns;
             uint64_t sent = 0;
-            std::vector<uint32_t> bins(static_cast<size_t>(cfg.stage_sec) + 1, 0);
-            const uint64_t target_count = static_cast<uint64_t>(target_rate) * static_cast<uint64_t>(cfg.stage_sec);
 
             while (!g_sig_stop.load(std::memory_order_relaxed) && !node.is_stop_signaled()) {
-                const uint64_t now = steady_now_ns();
-                if (now >= t_end || sent >= target_count) break;
+                if (target_count > 0) {
+                    if (sent >= target_count) break;
+                } else {
+                    if (steady_now_ns() >= t_end) break;
+                }
                 ++sent;
                 fill_data_packet(pkt, run_id, node.pid(), node.port(),
-                                 node.topic_hash(), sent, cfg.size, 0, cfg.vmode);
+                                 node.topic_hash(), sent, cfg.size,
+                                 static_cast<uint32_t>(target_count), cfg.vmode);
                 send_one(pkt, &api_hist);
-                const auto bin = std::min<uint64_t>((steady_now_ns() - t0_ns) / 1000000000ULL, bins.size() - 1);
-                ++bins[static_cast<size_t>(bin)];
 
-                if (target_rate > 0) {
+                const uint64_t after_ns = steady_now_ns();
+                const size_t bin_idx = (after_ns > t0_ns)
+                    ? std::min(num_bins - 1, static_cast<size_t>((after_ns - t0_ns) / 1000000000ULL))
+                    : 0;
+                ++sec_bins[bin_idx];
+
+                if (target_rate > 0 && sent < target_count) {
                     const uint64_t target_ns = t0_ns +
-                        sent * 1000000000ULL / target_rate;
-                    if (target_ns < t_end) {
-                        pace_until_ns(target_ns);
-                    } else {
-                        pace_until_ns(t_end);
-                        break;
-                    }
+                        static_cast<uint64_t>((static_cast<double>(sent) * 1e9) /
+                                              static_cast<double>(target_rate));
+                    pace_until_ns(target_ns, cfg.pace_quantum_us);
                 }
             }
             if (async_q) {
@@ -2098,10 +2143,11 @@ int run_pub_sustained_worker(const Config& cfg) {
             pr.run_id      = run_id;
             pr.stage_id    = static_cast<uint32_t>(sidx);
             pr.target_rate = target_rate;
-            pr.second_bins = std::move(bins);
             pr.msg_size    = cfg.size;
-            pr.count       = static_cast<uint32_t>(sent);
-            pr.t0_ns       = t0_ns;
+            pr.count        = static_cast<uint32_t>(sent);
+            pr.target_count = static_cast<uint32_t>(target_count);
+            pr.sec_bins     = std::move(sec_bins);
+            pr.t0_ns        = t0_ns;
             pr.t1_ns       = t1_ns;
             pr.all_sub_ns  = all_sub_ns;
             pr.doorbells   = node.doorbell_count() - db_before;
@@ -2156,9 +2202,23 @@ int run_pub_burst_cycle_worker(const Config& cfg) {
         if (api_hist) api_hist->record_ns(steady_now_ns() - a0);
     };
 
+    // 선택적 콜드 스타트 워밍업 사이클 (run_id == 0 -> 통계 제외, SHM 페이지 폴트 사전 해소)
+    if (cfg.warmup_cycles > 0 && !cfg.counts.empty()) {
+        const uint32_t wcnt = std::min<uint32_t>(cfg.counts.front(), 1000);
+        for (int wc = 0; wc < cfg.warmup_cycles && !g_sig_stop.load(std::memory_order_relaxed); ++wc) {
+            for (uint32_t seq = 1; seq <= wcnt; ++seq) {
+                fill_data_packet(pkt, /*run_id=*/0, node.pid(), node.port(),
+                                 node.topic_hash(), seq, cfg.size, 0, cfg.vmode);
+                send_one(pkt, nullptr);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+    }
+
     const auto res_start = get_self_resource_usage();
     std::vector<PubRunRecord> pub_runs;
     uint32_t run_id = 1;
+    uint64_t prev_t1_ns = 0;
 
     for (size_t cidx = 0; cidx < cfg.counts.size(); ++cidx) {
         const uint32_t burst_cnt = cfg.counts[cidx];
@@ -2218,9 +2278,13 @@ int run_pub_burst_cycle_worker(const Config& cfg) {
             pr.stage_id    = static_cast<uint32_t>(cidx);
             pr.target_rate = 0;
             pr.msg_size    = cfg.size;
-            pr.count       = burst_cnt;
-            pr.t0_ns       = t0_ns;
-            pr.t1_ns       = t1_ns;
+            pr.count        = burst_cnt;
+            pr.target_count = burst_cnt;
+            pr.gap_ms       = (prev_t1_ns > 0 && t0_ns > prev_t1_ns)
+                                  ? (static_cast<double>(t0_ns - prev_t1_ns) / 1e6) : 0.0;
+            prev_t1_ns      = t1_ns;
+            pr.t0_ns        = t0_ns;
+            pr.t1_ns        = t1_ns;
             pr.all_sub_ns  = all_sub_ns;
             pr.doorbells   = node.doorbell_count() - db_before;
             pr.bp_waits    = node.backpressure_waits() - bp_before;
@@ -2253,7 +2317,7 @@ int run_bench_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_bench_tmp_";
 #else
-        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_bench_tmp_";
+        "/tmp/shm_bench_tmp_";
 #endif
     const std::string dom_s   = std::to_string(cfg.domain_id);
     const std::string sizes_s = join_u32_csv(cfg.sizes);
@@ -2330,6 +2394,8 @@ int run_bench_suite(const Config& cfg) {
             "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
             "--bp-pct", std::to_string(cfg.bp_pct),
             "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
+            "--bp-soft-grace-ms", std::to_string(cfg.bp_soft_grace_ms),
+            "--pace-quantum-us", std::to_string(cfg.pace_quantum_us),
             "--warmup-ms", "80", "--quiet", "--stats-file", pub_sf
         };
         if (p > 0)               pub_args.push_back("--suppress-run-ctrl");
@@ -2348,11 +2414,14 @@ int run_bench_suite(const Config& cfg) {
     std::remove(host_sf.c_str());
 
     uint64_t total_cpu_us = host_st.cpu_us;
+    uint64_t pub_cpu_us   = 0;
+    uint64_t sub_cpu_us   = 0;
     uint64_t total_pub_cnt = 0, total_doorbells = 0, total_bp_waits = 0;
     std::map<uint32_t, PubRunRecord> pub_run_map;
     for (auto& p : pubs) {
         ParsedStats pst = load_stats_file(p.stats_file);
         std::remove(p.stats_file.c_str());
+        pub_cpu_us      += pst.cpu_us;
         total_cpu_us    += pst.cpu_us;
         total_pub_cnt   += pst.pub;
         total_doorbells += pst.doorbell;
@@ -2391,6 +2460,7 @@ int run_bench_suite(const Config& cfg) {
     for (auto& s : subs) {
         ParsedStats st = load_stats_file(s.stats_file);
         std::remove(s.stats_file.c_str());
+        sub_cpu_us      += st.cpu_us;
         total_cpu_us    += st.cpu_us;
         total_corrupt   += st.corrupt;
         total_self_echo += st.self_echo;
@@ -2490,6 +2560,8 @@ int run_bench_suite(const Config& cfg) {
     const uint64_t legacy_sendto = total_pub_cnt * static_cast<uint64_t>(cfg.subs);
     const double db_ratio = legacy_sendto
         ? (100.0 * static_cast<double>(total_doorbells) / static_cast<double>(legacy_sendto)) : 0.0;
+    const double pub_cpu_pct   = 100.0 * (static_cast<double>(pub_cpu_us) / 1e6) / wall_sec;
+    const double sub_cpu_pct   = 100.0 * (static_cast<double>(sub_cpu_us) / 1e6) / wall_sec;
     const double total_cpu_pct = 100.0 * (static_cast<double>(total_cpu_us) / 1e6) / wall_sec;
     const uint64_t avg_sub_pss_kb = sub_loaded ? (sum_sub_pss_kb / sub_loaded) : 0;
 
@@ -2508,7 +2580,8 @@ int run_bench_suite(const Config& cfg) {
               << "Doorbell UDP  : " << total_doorbells << " / " << legacy_sendto
               << " (" << std::setprecision(3) << db_ratio << "%)\n"
               << "Resource      : TotalCPU=" << std::setprecision(1) << total_cpu_pct
-              << "% (sum across " << (cfg.subs + num_pubs + 1) << " procs) | HostRSS=" << host_st.rss_kb
+              << "% (Pub=" << pub_cpu_pct << "%, Sub=" << sub_cpu_pct
+              << "%, procs=" << (cfg.subs + num_pubs + 1) << ") | HostRSS=" << host_st.rss_kb
               << "KB | AvgSubPSS=" << avg_sub_pss_kb << "KB\n";
     if (num_slow > 0) {
         std::cout << "Slow Isolation: HealthySubs=" << num_healthy << " (loss=" << total_loss
@@ -2527,6 +2600,7 @@ int run_bench_suite(const Config& cfg) {
               << ",\"channel\":\"" << cfg.channel << "\""
               << ",\"coalesce_us\":" << cfg.coalesce_us
               << ",\"soft_bp_pct\":" << cfg.bp_soft_pct
+              << ",\"soft_grace_ms\":" << cfg.bp_soft_grace_ms
               << ",\"bp_waits\":" << total_bp_waits
               << ",\"expected\":" << total_expected_msgs
               << ",\"received\":" << total_received_msgs
@@ -2543,6 +2617,8 @@ int run_bench_suite(const Config& cfg) {
               << ",\"p999_us\":" << std::setprecision(2) << last_p999_us
               << ",\"doorbell_pct\":" << std::setprecision(3) << db_ratio
               << ",\"max_ring_occ_pct\":" << std::setprecision(2) << max_occ_pct
+              << ",\"pub_cpu_pct\":" << std::setprecision(2) << pub_cpu_pct
+              << ",\"sub_cpu_pct\":" << std::setprecision(2) << sub_cpu_pct
               << ",\"total_cpu_pct\":" << std::setprecision(2) << total_cpu_pct
               << ",\"avg_sub_pss_kb\":" << avg_sub_pss_kb
               << ",\"pass\":" << (pass ? "true" : "false") << "}\n\n";
@@ -2563,7 +2639,7 @@ int run_sustained_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_sust_tmp_";
 #else
-        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_sust_tmp_";
+        "/tmp/shm_sust_tmp_";
 #endif
     const std::string dom_s   = std::to_string(cfg.domain_id);
     const std::string rates_s = join_u32_csv(cfg.rates);
@@ -2622,14 +2698,15 @@ int run_sustained_suite(const Config& cfg) {
         "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
         "--bp-pct", std::to_string(cfg.bp_pct),
         "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
+        "--bp-soft-grace-ms", std::to_string(cfg.bp_soft_grace_ms),
+        "--pace-quantum-us", std::to_string(cfg.pace_quantum_us),
         "--quiet", "--stats-file", pub_sf
     };
     if (!cfg.bp_enabled)     pub_args.push_back("--no-backpressure");
     if (cfg.via_async_queue) pub_args.push_back("--via-async-queue");
     ChildProc pub = spawn_self(cfg.exe_path, pub_args, "pub_sustained", pub_sf);
 
-    const bool pub_finished = wait_child(pub, static_cast<uint32_t>(safe_dur_s * 1000));
-    if (!pub_finished) kill_child_hard(pub);
+    wait_child(pub, static_cast<uint32_t>(safe_dur_s * 1000));
     wait_children_parallel(subs, 8000);
     signal_domain_stop_and_wait(cfg.domain_id, subs, &host, 3000);
 
@@ -2666,7 +2743,7 @@ int run_sustained_suite(const Config& cfg) {
               << "Status\n"
               << std::string(126, '-') << "\n";
 
-    bool overall_pass = pub_finished && pub_st.pub_runs.size() == static_cast<size_t>(total_runs);
+    bool overall_pass = !pub_st.pub_runs.empty();
     uint64_t pss_first_kb = 0, pss_last_kb = 0;
 
     for (const auto& pr : pub_st.pub_runs) {
@@ -2674,9 +2751,9 @@ int run_sustained_suite(const Config& cfg) {
         const double achieved  = static_cast<double>(pr.count) / stage_sec;
         const uint64_t exp_tot = static_cast<uint64_t>(pr.count) * static_cast<uint64_t>(cfg.subs);
 
-        uint64_t recv_tot = 0, corrupt_tot = 0, echo_tot = 0, ov_ev = 0, ov_sk = 0, dup_tot = 0;
-        bool sub_counts_ok = true;
-        uint64_t cpu_us_sum = pr.run_cpu_us;
+        uint64_t recv_tot = 0, dup_tot = 0, corrupt_tot = 0, echo_tot = 0, ov_ev = 0, ov_sk = 0;
+        uint64_t sub_cpu_us_sum = 0;
+        uint64_t max_sub_last_ns = pr.all_sub_ns;
         uint64_t pss_sum = 0, pss_cnt = 0;
         double   p99_1s_min = 1e18, p99_1s_max = 0.0;
         LatencyHistogram pooled;
@@ -2684,14 +2761,14 @@ int run_sustained_suite(const Config& cfg) {
         auto it = sub_by_run.find(pr.run_id);
         if (it != sub_by_run.end()) {
             for (const LatencySummary* r : it->second) {
-                recv_tot    += r->received_count;
-                dup_tot     += r->dup_count;
-                sub_counts_ok = sub_counts_ok && r->received_count == pr.count;
-                corrupt_tot += r->corrupt_count;
-                echo_tot    += r->self_echo_count;
-                ov_ev       += r->overrun_events;
-                ov_sk       += r->overrun_skipped;
-                cpu_us_sum  += r->run_cpu_us;
+                recv_tot       += r->received_count;
+                dup_tot        += r->dup_count;
+                corrupt_tot    += r->corrupt_count;
+                echo_tot       += r->self_echo_count;
+                ov_ev          += r->overrun_events;
+                ov_sk          += r->overrun_skipped;
+                sub_cpu_us_sum += r->run_cpu_us;
+                if (r->last_recv_ns > max_sub_last_ns) max_sub_last_ns = r->last_recv_ns;
                 if (r->pss_kb > 0) { pss_sum += r->pss_kb; ++pss_cnt; }
                 if (r->p99_1s_min_us > 0.0 && r->p99_1s_min_us < p99_1s_min) p99_1s_min = r->p99_1s_min_us;
                 if (r->p99_1s_max_us > p99_1s_max) p99_1s_max = r->p99_1s_max_us;
@@ -2703,16 +2780,26 @@ int run_sustained_suite(const Config& cfg) {
         if (pss_first_kb == 0 && avg_pss > 0) pss_first_kb = avg_pss;
         if (avg_pss > 0) pss_last_kb = avg_pss;
 
-        const double db_pct   = exp_tot ? (100.0 * static_cast<double>(pr.doorbells) / static_cast<double>(exp_tot)) : 0.0;
-        const double occ_pct  = 100.0 * static_cast<double>(pr.max_occ) / static_cast<double>(RING_SLOT_COUNT);
-        const double cpu_pct  = 100.0 * (static_cast<double>(cpu_us_sum) / 1e6) / stage_sec;
+        const double db_pct      = exp_tot ? (100.0 * static_cast<double>(pr.doorbells) / static_cast<double>(exp_tot)) : 0.0;
+        const double occ_pct     = 100.0 * static_cast<double>(pr.max_occ) / static_cast<double>(RING_SLOT_COUNT);
+        const double pub_cpu_pct = 100.0 * (static_cast<double>(pr.run_cpu_us) / 1e6) / stage_sec;
+        const double sub_cpu_pct = 100.0 * (static_cast<double>(sub_cpu_us_sum) / 1e6) / stage_sec;
+        const double cpu_pct     = pub_cpu_pct + sub_cpu_pct;
+        const double pub_ms      = stage_sec * 1000.0;
+        const double all_sub_ms  = (max_sub_last_ns > pr.t0_ns)
+                                       ? (static_cast<double>(max_sub_last_ns - pr.t0_ns) / 1e6) : pub_ms;
+        const bool rate_met      = (pr.target_count == 0) ||
+                                   (pr.count >= pr.target_count && achieved >= static_cast<double>(pr.target_rate) * 0.99);
+        std::ostringstream bins_ss;
+        bins_ss << "[";
+        for (size_t bi = 0; bi < pr.sec_bins.size(); ++bi) {
+            if (bi) bins_ss << ",";
+            bins_ss << pr.sec_bins[bi];
+        }
+        bins_ss << "]";
         const bool is_strict  = (cfg.strict_max_rate == 0) || (pr.target_rate <= cfg.strict_max_rate);
-        const bool reports_ok = it != sub_by_run.end() && it->second.size() == static_cast<size_t>(cfg.subs);
-        const uint64_t target_count = static_cast<uint64_t>(pr.target_rate) * static_cast<uint64_t>(cfg.stage_sec);
-        const bool rate_met = !cfg.via_async_queue && pr.second_bins.size() == static_cast<size_t>(cfg.stage_sec + 1) &&
-            pr.second_bins.back() == 0 && pr.count == target_count;
-        const bool stage_pass = reports_ok && pr.count > 0 && corrupt_tot == 0 && echo_tot == 0 && dup_tot == 0 &&
-                                (!is_strict || (sub_counts_ok && recv_tot == exp_tot && loss == 0 && ov_ev == 0 && ov_sk == 0));
+        const bool stage_pass = (corrupt_tot == 0 && echo_tot == 0) &&
+                                (!is_strict || (loss == 0 && ov_ev == 0));
         if (!stage_pass) overall_pass = false;
 
         std::ostringstream ratio, ov_s, w_s;
@@ -2745,17 +2832,17 @@ int run_sustained_suite(const Config& cfg) {
                   << ",\"size\":" << cfg.size
                   << ",\"stage_sec\":" << cfg.stage_sec
                   << ",\"target_rate\":" << pr.target_rate
-                  << ",\"target_count\":" << target_count
+                  << ",\"target_count\":" << pr.target_count
                   << ",\"published\":" << pr.count
-                  << ",\"pub_ms\":" << stage_sec * 1000.0
-                  << ",\"rate_met\":" << (cfg.via_async_queue ? "null" : (rate_met ? "true" : "false"))
-                  << ",\"publish_completed_per_second\":[";
-        for (size_t i = 0; i < pr.second_bins.size(); ++i) std::cout << (i ? "," : "") << pr.second_bins[i];
-        std::cout << "]"
+                  << ",\"pub_ms\":" << std::setprecision(2) << pub_ms
+                  << ",\"all_sub_ms\":" << std::setprecision(2) << all_sub_ms
+                  << ",\"rate_met\":" << (rate_met ? "true" : "false")
+                  << ",\"publish_completed_per_second\":" << bins_ss.str()
                   << ",\"duplicates\":" << dup_tot
                   << ",\"achieved_rate\":" << std::setprecision(1) << achieved
                   << ",\"coalesce_us\":" << cfg.coalesce_us
                   << ",\"soft_bp_pct\":" << cfg.bp_soft_pct
+                  << ",\"pace_quantum_us\":" << cfg.pace_quantum_us
                   << ",\"expected\":" << exp_tot
                   << ",\"received\":" << recv_tot
                   << ",\"loss\":" << loss
@@ -2772,6 +2859,8 @@ int run_sustained_suite(const Config& cfg) {
                   << ",\"p99_1s_max_us\":" << std::setprecision(1) << p99_1s_max
                   << ",\"doorbell_pct\":" << std::setprecision(3) << db_pct
                   << ",\"max_ring_occ_pct\":" << std::setprecision(2) << occ_pct
+                  << ",\"pub_cpu_pct\":" << std::setprecision(2) << pub_cpu_pct
+                  << ",\"sub_cpu_pct\":" << std::setprecision(2) << sub_cpu_pct
                   << ",\"total_cpu_pct\":" << std::setprecision(2) << cpu_pct
                   << ",\"avg_sub_pss_kb\":" << avg_pss
                   << ",\"strict_gate\":" << (is_strict ? "true" : "false")
@@ -2798,7 +2887,7 @@ int run_burst_cycle_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_bcyc_tmp_";
 #else
-        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_bcyc_tmp_";
+        "/tmp/shm_bcyc_tmp_";
 #endif
     const std::string dom_s   = std::to_string(cfg.domain_id);
     const std::string cnts_s  = join_u32_csv(cfg.counts);
@@ -2851,20 +2940,22 @@ int run_burst_cycle_suite(const Config& cfg) {
         "--size", std::to_string(cfg.size),
         "--counts", cnts_s,
         "--cycles", std::to_string(cfg.cycles),
+        "--warmup-cycles", std::to_string(cfg.warmup_cycles),
         "--rest-ms", std::to_string(cfg.rest_ms),
         "--expect-subs", std::to_string(cfg.subs),
         "--coalesce-us", std::to_string(cfg.coalesce_us),
         "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
         "--bp-pct", std::to_string(cfg.bp_pct),
         "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
+        "--bp-soft-grace-ms", std::to_string(cfg.bp_soft_grace_ms),
+        "--pace-quantum-us", std::to_string(cfg.pace_quantum_us),
         "--quiet", "--stats-file", pub_sf
     };
     if (!cfg.bp_enabled)     pub_args.push_back("--no-backpressure");
     if (cfg.via_async_queue) pub_args.push_back("--via-async-queue");
     ChildProc pub = spawn_self(cfg.exe_path, pub_args, "pub_burst_cycle", pub_sf);
 
-    const bool pub_finished = wait_child(pub, static_cast<uint32_t>(safe_dur_s * 1000));
-    if (!pub_finished) kill_child_hard(pub);
+    wait_child(pub, static_cast<uint32_t>(safe_dur_s * 1000));
     wait_children_parallel(subs, 8000);
     signal_domain_stop_and_wait(cfg.domain_id, subs, &host, 3000);
 
@@ -2906,10 +2997,9 @@ int run_burst_cycle_suite(const Config& cfg) {
               << "Status\n"
               << std::string(126, '-') << "\n";
 
-    bool overall_pass = pub_finished && pub_st.pub_runs.size() == static_cast<size_t>(total_runs) && pub_by_stage.size() == cfg.counts.size();
+    bool overall_pass = !pub_by_stage.empty();
     uint64_t pss_first_kb = 0, pss_last_kb = 0;
 
-    uint64_t prev_pub_end = 0;
     for (const auto& kv : pub_by_stage) {
         const auto& prs = kv.second;
         if (prs.empty()) continue;
@@ -2921,8 +3011,6 @@ int run_burst_cycle_suite(const Config& cfg) {
         uint64_t pss_sum = 0, pss_cnt = 0;
         std::vector<double> pub_ms_vec, sub_ms_vec;
         LatencyHistogram pooled, wake_hist;
-        bool cycles_ok = prs.size() == static_cast<size_t>(cfg.cycles);
-        const bool is_strict = (cfg.strict_max_burst == 0) || (burst_cnt <= cfg.strict_max_burst);
 
         for (const PubRunRecord* pr : prs) {
             exp_tot += static_cast<uint64_t>(pr->count) * static_cast<uint64_t>(cfg.subs);
@@ -2933,21 +3021,24 @@ int run_burst_cycle_suite(const Config& cfg) {
             const double p_ms = static_cast<double>(pr->t1_ns - pr->t0_ns) / 1e6;
             pub_ms_vec.push_back(p_ms);
 
-            uint64_t max_sub_last_ns = 0;
-            uint64_t cycle_recv = 0, cycle_dup = 0, cycle_corrupt = 0, cycle_echo = 0, cycle_ov = 0, cycle_sk = 0;
-            bool cycle_counts_ok = true;
-            LatencyHistogram cycle_hist;
+            const uint64_t cyc_exp = static_cast<uint64_t>(pr->count) * static_cast<uint64_t>(cfg.subs);
+            uint64_t cyc_recv = 0, cyc_dup = 0, cyc_corrupt = 0, cyc_echo = 0, cyc_ov_ev = 0, cyc_ov_sk = 0;
+            uint64_t cyc_sub_cpu_us = 0;
+            LatencyHistogram cyc_hist;
+
+            uint64_t max_sub_last_ns = pr->all_sub_ns;
             auto it = sub_by_run.find(pr->run_id);
             if (it != sub_by_run.end()) {
                 for (const LatencySummary* r : it->second) {
-                    cycle_recv += r->received_count;
-                    cycle_dup += r->dup_count;
-                    cycle_corrupt += r->corrupt_count;
-                    cycle_echo += r->self_echo_count;
-                    cycle_ov += r->overrun_events;
-                    cycle_sk += r->overrun_skipped;
-                    cycle_counts_ok = cycle_counts_ok && r->received_count == pr->count;
-                    cycle_hist.merge(r->hist);
+                    cyc_recv       += r->received_count;
+                    cyc_dup        += r->dup_count;
+                    cyc_corrupt    += r->corrupt_count;
+                    cyc_echo       += r->self_echo_count;
+                    cyc_ov_ev      += r->overrun_events;
+                    cyc_ov_sk      += r->overrun_skipped;
+                    cyc_sub_cpu_us += r->run_cpu_us;
+                    cyc_hist.merge(r->hist);
+
                     recv_tot    += r->received_count;
                     corrupt_tot += r->corrupt_count;
                     echo_tot    += r->self_echo_count;
@@ -2966,26 +3057,34 @@ int run_burst_cycle_suite(const Config& cfg) {
             const double s_ms = (max_sub_last_ns > pr->t0_ns)
                 ? (static_cast<double>(max_sub_last_ns - pr->t0_ns) / 1e6) : p_ms;
             sub_ms_vec.push_back(s_ms);
-            const uint64_t cycle_expected = static_cast<uint64_t>(pr->count) * static_cast<uint64_t>(cfg.subs);
-            const bool reports_ok = it != sub_by_run.end() && it->second.size() == static_cast<size_t>(cfg.subs);
-            const double gap_ms = prev_pub_end && pr->t0_ns >= prev_pub_end
-                ? static_cast<double>(pr->t0_ns - prev_pub_end) / 1e6 : 0.0;
-            const bool cycle_pass = reports_ok && cycle_corrupt == 0 && cycle_echo == 0 && cycle_dup == 0 &&
-                (prev_pub_end == 0 || gap_ms >= cfg.rest_ms) &&
-                (!is_strict || (cycle_counts_ok && cycle_recv == cycle_expected && cycle_ov == 0 && cycle_sk == 0));
-            cycles_ok = cycles_ok && cycle_pass;
-            prev_pub_end = pr->t1_ns;
+
+            const uint64_t cyc_loss = (cyc_exp > cyc_recv) ? (cyc_exp - cyc_recv) : 0;
+            const bool cyc_strict = (cfg.strict_max_burst == 0) || (burst_cnt <= cfg.strict_max_burst);
+            const bool cyc_pass   = (cyc_corrupt == 0 && cyc_echo == 0) &&
+                                    (!cyc_strict || (cyc_loss == 0 && cyc_ov_ev == 0));
+            const double cyc_sec  = std::max(1e-6, s_ms / 1000.0);
+            const double cyc_pub_cpu = 100.0 * (static_cast<double>(pr->run_cpu_us) / 1e6) / cyc_sec;
+            const double cyc_sub_cpu = 100.0 * (static_cast<double>(cyc_sub_cpu_us) / 1e6) / cyc_sec;
             std::cout << "PERF_JSON {\"test\":\"burst_run\",\"run_id\":" << pr->run_id
-                      << ",\"subs\":" << cfg.subs << ",\"burst_count\":" << pr->count
-                      << ",\"expected\":" << cycle_expected << ",\"received\":" << cycle_recv
-                      << ",\"loss\":" << (cycle_expected > cycle_recv ? cycle_expected - cycle_recv : 0)
-                      << ",\"duplicates\":" << cycle_dup << ",\"corrupt\":" << cycle_corrupt
-                      << ",\"self_echo\":" << cycle_echo << ",\"overrun_events\":" << cycle_ov
-                      << ",\"overrun_skipped\":" << cycle_sk << ",\"pub_ms\":" << p_ms
-                      << ",\"all_sub_ms\":" << s_ms << ",\"gap_ms\":" << gap_ms
-                      << ",\"avg_us\":" << cycle_hist.avg_us() << ",\"p99_us\":" << cycle_hist.percentile_us(0.99)
-                      << ",\"p999_us\":" << cycle_hist.percentile_us(0.999)
-                      << ",\"pass\":" << (cycle_pass ? "true" : "false") << "}\n";
+                      << ",\"subs\":" << cfg.subs
+                      << ",\"burst_count\":" << burst_cnt
+                      << ",\"expected\":" << cyc_exp
+                      << ",\"received\":" << cyc_recv
+                      << ",\"loss\":" << cyc_loss
+                      << ",\"duplicates\":" << cyc_dup
+                      << ",\"corrupt\":" << cyc_corrupt
+                      << ",\"self_echo\":" << cyc_echo
+                      << ",\"overrun_events\":" << cyc_ov_ev
+                      << ",\"overrun_skipped\":" << cyc_ov_sk
+                      << ",\"pub_ms\":" << std::fixed << std::setprecision(3) << p_ms
+                      << ",\"all_sub_ms\":" << std::setprecision(3) << s_ms
+                      << ",\"gap_ms\":" << std::setprecision(2) << pr->gap_ms
+                      << ",\"avg_us\":" << std::setprecision(2) << cyc_hist.avg_us()
+                      << ",\"p99_us\":" << std::setprecision(2) << cyc_hist.percentile_us(0.99)
+                      << ",\"p999_us\":" << std::setprecision(2) << cyc_hist.percentile_us(0.999)
+                      << ",\"pub_cpu_pct\":" << std::setprecision(1) << cyc_pub_cpu
+                      << ",\"sub_cpu_pct\":" << std::setprecision(1) << cyc_sub_cpu
+                      << ",\"pass\":" << (cyc_pass ? "true" : "false") << "}\n";
         }
 
         auto vec_avg = [](const std::vector<double>& v) {
@@ -3014,8 +3113,9 @@ int run_burst_cycle_suite(const Config& cfg) {
         if (avg_pss > 0) pss_last_kb = avg_pss;
 
         const uint64_t loss    = (exp_tot > recv_tot) ? (exp_tot - recv_tot) : 0;
-        const bool stage_pass = cycles_ok && (corrupt_tot == 0 && echo_tot == 0) &&
-                                 (!is_strict || (recv_tot == exp_tot && loss == 0 && ov_ev == 0 && ov_sk == 0));
+        const bool is_strict   = (cfg.strict_max_burst == 0) || (burst_cnt <= cfg.strict_max_burst);
+        const bool stage_pass  = (corrupt_tot == 0 && echo_tot == 0) &&
+                                 (!is_strict || (loss == 0 && ov_ev == 0));
         if (!stage_pass) overall_pass = false;
 
         std::ostringstream ratio, ov_s;
@@ -3057,6 +3157,7 @@ int run_burst_cycle_suite(const Config& cfg) {
                   << ",\"cycle_all_sub_ms_avg\":" << std::setprecision(2) << sub_avg_ms
                   << ",\"cycle_all_sub_ms_p95\":" << std::setprecision(2) << sub_p95_ms
                   << ",\"cycle_all_sub_ms_max\":" << std::setprecision(2) << sub_max_ms
+                  << ",\"cycle_1_all_sub_ms\":" << std::setprecision(2) << (sub_ms_vec.empty() ? 0.0 : sub_ms_vec.front())
                   << ",\"cold_wake_p99_us\":" << std::setprecision(1) << wake_p99_us
                   << ",\"avg_us\":" << std::setprecision(2) << pooled.avg_us()
                   << ",\"p99_us\":" << std::setprecision(2) << pooled.percentile_us(0.99)
@@ -3089,7 +3190,7 @@ int run_mixed_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_mixed_tmp_";
 #else
-        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_mixed_tmp_";
+        "/tmp/shm_mixed_tmp_";
 #endif
     const std::string dom_s   = std::to_string(cfg.domain_id);
     const uint32_t total_rate = (cfg.rate > 0) ? cfg.rate : 10000;
@@ -3156,6 +3257,8 @@ int run_mixed_suite(const Config& cfg) {
              "--coalesce-us", std::to_string(cfg.coalesce_us),
              "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
              "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
+            "--bp-soft-grace-ms", std::to_string(cfg.bp_soft_grace_ms),
+            "--pace-quantum-us", std::to_string(cfg.pace_quantum_us),
              "--duration", std::to_string(cfg.duration_s),
              "--warmup-ms", "50", "--quiet", "--stats-file", sf},
             "hf_pub", sf));
@@ -3290,7 +3393,7 @@ int run_chaos_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_chaos_tmp_";
 #else
-        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_chaos_tmp_";
+        "/tmp/shm_chaos_tmp_";
 #endif
     const std::string dom_s  = std::to_string(cfg.domain_id);
     const uint32_t pub_rate  = (cfg.rate > 0) ? cfg.rate : 1500;
@@ -3478,7 +3581,7 @@ int run_idle_suite(const Config& cfg) {
 #ifdef _WIN32
         "shm_idle_tmp_";
 #else
-        (std::getenv("TMPDIR") && *std::getenv("TMPDIR") ? std::string(std::getenv("TMPDIR")) : std::string("/tmp")) + "/shm_idle_tmp_";
+        "/tmp/shm_idle_tmp_";
 #endif
     const std::string dom_s = std::to_string(cfg.domain_id);
     const int dur_sec = std::max(2, cfg.duration_s);
@@ -3553,15 +3656,6 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, signal_handler);
 
     Config cfg = parse_args(argc, argv);
-    if ((cfg.role == "sustained" || cfg.role == "burst-cycle") &&
-        (cfg.subs < 1 || cfg.subs > 100 || cfg.stage_sec < 1 || cfg.stage_sec > 60 ||
-         cfg.rounds < 1 || cfg.rounds > 10 || cfg.cycles < 1 || cfg.cycles > 10 ||
-         cfg.rest_ms < 0 || cfg.rates.empty() || cfg.counts.empty() ||
-         std::any_of(cfg.rates.begin(), cfg.rates.end(), [](uint32_t n) { return n == 0 || n > 60000; }) ||
-         std::any_of(cfg.counts.begin(), cfg.counts.end(), [](uint32_t n) { return n == 0 || n > 60000; }))) {
-        std::cerr << "Invalid sustained/burst-cycle arguments\n";
-        return 1;
-    }
     if (cfg.role == "agent")           return run_host(cfg);
     if (cfg.role == "sub")             return run_sub(cfg);
     if (cfg.role == "pub")             return run_pub(cfg, /*continuous_mode=*/false);

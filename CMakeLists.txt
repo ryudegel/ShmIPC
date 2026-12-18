@@ -33,8 +33,8 @@ target_link_libraries(shm_ring_test PRIVATE shm_ipc)
 
 if(SHM_IPC_STRICT_WARNINGS)
     target_compile_options(shm_ring_test PRIVATE
-        "$<$<CXX_COMPILER_ID:MSVC>:/W4;/WX;/wd4324>"
-        "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra;-Werror>"
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Werror>
     )
 endif()
 

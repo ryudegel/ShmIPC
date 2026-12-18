@@ -345,54 +345,75 @@ private:
                                      ? ((static_cast<uint64_t>(RING_SLOT_COUNT) * bp_cfg_.soft_watermark_pct) / 100ULL)
                                      : high_wm;
 
-        // Fast-path: 직전 안전 상한(soft_wm) 미만이면 피어 스캔 0회 (정속 25k/s 영향 0%)
-        if (topicId == last_bp_topic_ && head < last_bp_safe_head_) {
+        // Fast-path: atomic relaxed 조회로 외부 락 미사용 호출 시에도 데이터 레이스 차단
+        const uint64_t cached_topic = last_bp_topic_.load(std::memory_order_relaxed);
+        const uint64_t cached_safe  = last_bp_safe_head_.load(std::memory_order_relaxed);
+        if (topicId == cached_topic && head < cached_safe) {
             if ((head & 255ULL) != 0) return;
         }
 
-        const uint64_t stale_ns = static_cast<uint64_t>(bp_cfg_.stale_grace_ms) * 1000000ULL;
-        const uint64_t start_ns = steady_now_ns();
-        const uint64_t deadline = start_ns + static_cast<uint64_t>(bp_cfg_.max_wait_us) * 1000ULL;
-        bool soft_paced_once    = false;
+        const uint64_t hard_stale_ns = static_cast<uint64_t>(bp_cfg_.stale_grace_ms) * 1000000ULL;
+        const bool use_soft_grace    = (bp_cfg_.soft_stale_grace_ms > 0 &&
+                                        bp_cfg_.soft_stale_grace_ms < bp_cfg_.stale_grace_ms);
+        const uint64_t soft_stale_ns = use_soft_grace
+                                           ? (static_cast<uint64_t>(bp_cfg_.soft_stale_grace_ms) * 1000000ULL)
+                                           : hard_stale_ns;
+        const uint64_t start_ns      = steady_now_ns();
+        const uint64_t deadline      = start_ns + static_cast<uint64_t>(bp_cfg_.max_wait_us) * 1000ULL;
+        bool soft_paced_once         = false;
 
         while (true) {
             const uint64_t cur_head = bus_.current_write_seq();
             const uint64_t now_ns   = steady_now_ns();
-            uint64_t min_seq        = cur_head;
+            uint64_t min_seq_hard   = cur_head;
+            uint64_t min_seq_soft   = cur_head;
 
             for (const auto& peer : peers) {
                 if (peer.slot_ref.idx < 0 || peer.udp_port == 0 || peer.udp_port == port_) continue;
                 uint64_t rseq = cur_head;
                 if (bus_.get_active_awake_read_seq(peer.slot_ref, peer.udp_port,
-                                                   cur_head, now_ns, stale_ns, rseq)) {
-                    if (rseq < min_seq) min_seq = rseq;
+                                                   cur_head, now_ns, hard_stale_ns, rseq)) {
+                    if (rseq < min_seq_hard) min_seq_hard = rseq;
+                    if (!use_soft_grace && rseq < min_seq_soft) min_seq_soft = rseq;
+                }
+                if (use_soft_grace) {
+                    uint64_t sseq = cur_head;
+                    if (bus_.get_active_awake_read_seq(peer.slot_ref, peer.udp_port,
+                                                       cur_head, now_ns, soft_stale_ns, sseq)) {
+                        if (sseq < min_seq_soft) min_seq_soft = sseq;
+                    }
                 }
             }
 
-            const uint64_t occ = (cur_head > min_seq) ? (cur_head - min_seq) : 0;
-            updateMaxOccupancy(occ);
+            const uint64_t occ_hard = (cur_head > min_seq_hard) ? (cur_head - min_seq_hard) : 0;
+            const uint64_t occ_soft = (cur_head > min_seq_soft) ? (cur_head - min_seq_soft) : 0;
+            updateMaxOccupancy(occ_hard);
 
-            last_bp_topic_     = topicId;
-            last_bp_safe_head_ = min_seq + soft_wm;
+            const uint64_t soft_limit = (use_soft_grace ? min_seq_soft : min_seq_hard) + soft_wm;
+            const uint64_t hard_limit = min_seq_hard + high_wm;
+            const uint64_t safe_limit = (soft_limit < hard_limit) ? soft_limit : hard_limit;
+            last_bp_topic_.store(topicId, std::memory_order_relaxed);
+            last_bp_safe_head_.store(safe_limit, std::memory_order_relaxed);
 
-            if (occ < soft_wm || now_ns >= deadline) {
-                return;
-            }
-            // Soft 구간(25%~80%): 발행 1건당 최대 1회 경량 양보로 Burst Tail Latency 사전 완화
-            if (occ < high_wm) {
-                if (soft_paced_once) return;
-                soft_paced_once = true;
+            // Hard 구간(>=80%): 기존 300ms Stale 격리 + 80% Bounded Backpressure 유지 (무손실 안전망)
+            if (occ_hard >= high_wm && now_ns < deadline) {
                 backpressureWaits_.fetch_add(1, std::memory_order_relaxed);
-                if (bp_cfg_.soft_backoff_us > 0) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(bp_cfg_.soft_backoff_us));
-                } else {
-                    std::this_thread::yield();
-                }
+                std::this_thread::sleep_for(std::chrono::microseconds(bp_cfg_.backoff_sleep_us));
+                continue;
+            }
+            if (occ_soft < soft_wm || now_ns >= deadline) {
                 return;
             }
-            // Hard 구간(>=80%): 기존 Bounded Backpressure 유지 (무손실 안전망)
+            // Soft 구간(기본 35%~80%): 발행 1건당 최대 1회 경량 양보로 Burst Tail 완화 & 느린 앱 전파 축소
+            if (soft_paced_once) return;
+            soft_paced_once = true;
             backpressureWaits_.fetch_add(1, std::memory_order_relaxed);
-            std::this_thread::sleep_for(std::chrono::microseconds(bp_cfg_.backoff_sleep_us));
+            if (bp_cfg_.soft_backoff_us > 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(bp_cfg_.soft_backoff_us));
+            } else {
+                std::this_thread::yield();
+            }
+            return;
         }
     }
 
@@ -515,8 +536,8 @@ private:
     uint32_t           idle_poll_timeout_ms_ = 500;
     uint64_t           last_udp_poll_ns_     = 0;
     BackpressureConfig bp_cfg_{};
-    uint64_t           last_bp_topic_        = 0;
-    uint64_t           last_bp_safe_head_    = 0;
+    std::atomic<uint64_t> last_bp_topic_{0};
+    std::atomic<uint64_t> last_bp_safe_head_{0};
 
     std::array<uint8_t, MAX_INLINE_PAYLOAD> packet_{};
 
