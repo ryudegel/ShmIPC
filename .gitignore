@@ -1,0 +1,29 @@
+# Build directories & artifacts
+build/
+out/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.exe
+shm_ring_test
+
+# Temporary test outputs
+shm_bench_tmp_*.txt
+shm_chaos_tmp_*.txt
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.vcxproj.user
+*.suo
+*.sln.docstates
+.DS_Store
