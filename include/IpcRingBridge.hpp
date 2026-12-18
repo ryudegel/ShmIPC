@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 // 공개 헤더(ABI)를 변경하지 않고 내부 구현 컨텍스트(PIMPL)에 통합하기 위한 브리지 헬퍼.
@@ -18,6 +19,8 @@
 //  - 중부하(5,000 msg/s x 100 Sub) 저CPU: sleeping_mask O(1) 스킵 + Doorbell Coalescing(2~5ms)
 //  - 무손실 + 장애격리: 토픽 한정 read_seq Bounded Backpressure (수면/사망/행 앱 자동 제외)
 namespace shm_ipc {
+
+enum class PublishStatus { Published, Busy, Backpressure, Unavailable };
 
 struct RingPeerEntry {
     uint16_t   udp_port           = 0;
@@ -47,6 +50,7 @@ public:
         bus_.detach();
     }
 
+    uint16_t localPort() const noexcept { return port_; }
     bool isAttached() const noexcept { return bus_.is_attached(); }
     ShmMpmcRingBus& bus() noexcept { return bus_; }
     const ShmMpmcRingBus& bus() const noexcept { return bus_; }
@@ -103,6 +107,27 @@ public:
                              NotifyDoorbell&& notifyDoorbell,
                              SendLegacyUdp&& sendLegacyUdp,
                              bool allowLegacyUdpFallback = false) {
+        return publishImpl(topicId, packet, length, control, peers, notifyDoorbell,
+                           sendLegacyUdp, allowLegacyUdpFallback, nullptr);
+    }
+
+    template<class NotifyDoorbell>
+    PublishStatus tryPublishNow(uint64_t topic, const void* packet, size_t length,
+                                std::vector<RingPeerEntry>& peers, NotifyDoorbell&& notify) {
+        PublishStatus status = PublishStatus::Unavailable;
+        auto unused = [](uint16_t, const void*, size_t) noexcept { return false; };
+        publishImpl(topic, packet, length, false, peers, notify, unused, false, &status);
+        return status;
+    }
+
+private:
+    template<class NotifyDoorbell, class SendLegacyUdp>
+    bool publishImpl(uint64_t topicId, const void* packet, size_t length, bool control,
+                     std::vector<RingPeerEntry>& peers, NotifyDoorbell& notifyDoorbell,
+                     SendLegacyUdp& sendLegacyUdp, bool allowLegacyUdpFallback,
+                     PublishStatus* immediate) {
+        // The synchronous adapter never sleeps or retries on writer contention.
+        if (immediate) *immediate = PublishStatus::Unavailable;
         if (control || !bus_.is_attached() ||
             !packet || !length || length > MAX_INLINE_PAYLOAD) {
             return false;
@@ -111,11 +136,21 @@ public:
 
         // 1) 토픽 한정 Bounded Backpressure (현재 토픽의 비수면 활성 피어만 검사, 유휴 앱 제외)
         if (bp_cfg_.enabled) {
-            applyTopicScopedBackpressure(topicId, peers);
+            if (!applyTopicScopedBackpressure(topicId, peers, immediate != nullptr)) {
+                if (immediate) *immediate = PublishStatus::Backpressure;
+                return false;
+            }
         }
 
         // 2) MPMC 링버퍼에 O(1) 단일 기록
-        if (!bus_.publish(topicId, pid_, port_, packet, length)) return false;
+        RobustLockResult lock_result = RobustLockResult::FAILED;
+        if (!bus_.publish(topicId, pid_, port_, packet, length, 0,
+                          immediate ? 0u : 2000u, &lock_result)) {
+            if (immediate && lock_result == RobustLockResult::TIMEOUT)
+                *immediate = PublishStatus::Busy;
+            return false;
+        }
+        if (immediate) *immediate = PublishStatus::Published;
         publishedCount_.fetch_add(1, std::memory_order_relaxed);
 
         // 3) O(1) Fast-path: 전원 깨어있으면 100피어 루프 및 캐시라인 스캔 생략 (~2ns)
@@ -161,10 +196,10 @@ public:
                     }
                 }
             }
-            if ((local_mask[0] | local_mask[1]) != 0) {
-                scheduleDeferredDoorbells(local_mask, local_refs, local_ports, cachedNowNs);
-            }
-            return true;
+            if ((local_mask[0] | local_mask[1]) == 0 ||
+                scheduleDeferredDoorbells(local_mask, local_refs, local_ports, cachedNowNs,
+                                          immediate != nullptr)) return true;
+            // Already published. If the worker holds the lock, notify directly.
         }
 
         // 5) 즉시 타겟 Doorbell 발송 (해당 토픽 peers 중 잠든 구독자만 깨움)
@@ -218,6 +253,7 @@ public:
         return true;
     }
 
+public:
     template <class NotifyDoorbell>
     bool trySendStoredPacket(uint64_t topicId,
                              const void* packet,
@@ -245,17 +281,21 @@ public:
         if (bus_.consume_epoch_change()) refresh();
 
         bool reachedEmpty = false;
-        unsigned delivered = 0;
-        for (unsigned skipped = 0; delivered < 256 && skipped < 1024; ) {
+        unsigned delivered = 0, skipped = 0;
+        for (; delivered < 256 && skipped < 1024; ) {
             size_t len = 0;
+            uint64_t topic = 0;
             const auto status = bus_.try_pop_filtered(subscribed, pid_, port_,
-                                                      packet_.data(), packet_.size(), len);
+                                                      packet_.data(), packet_.size(), len, &topic);
             if (status == PopStatus::EMPTY) {
                 reachedEmpty = true;
                 break;
             }
             if (status == PopStatus::OK) {
-                receive(packet_.data(), len);
+                if constexpr (std::is_invocable_v<Receive&, uint64_t, uint8_t*, size_t>)
+                    receive(topic, packet_.data(), len);
+                else
+                    receive(packet_.data(), len);
                 ++delivered;
                 continue;
             }
@@ -271,7 +311,7 @@ public:
             }
         }
 
-        if (delivered > 0) {
+        if (delivered || skipped) {
             bus_.publish_read_cursor();
         }
 
@@ -339,7 +379,7 @@ private:
                !maxRingOccupancy_.compare_exchange_weak(prev, occ, std::memory_order_relaxed)) {}
     }
 
-    void applyTopicScopedBackpressure(uint64_t topicId, std::vector<RingPeerEntry>& peers) noexcept {
+    bool applyTopicScopedBackpressure(uint64_t topicId, std::vector<RingPeerEntry>& peers, bool immediate) noexcept {
         const uint64_t head    = bus_.current_write_seq();
         const uint64_t high_wm = (static_cast<uint64_t>(RING_SLOT_COUNT) * bp_cfg_.high_watermark_pct) / 100ULL;
         const uint64_t soft_wm = (bp_cfg_.soft_watermark_pct > 0 &&
@@ -351,7 +391,7 @@ private:
         if ((head & 255ULL) != 0 && !bp_cache_busy_.test_and_set(std::memory_order_acquire)) {
             const bool hit = topicId == last_bp_topic_ && head < last_bp_safe_head_;
             bp_cache_busy_.clear(std::memory_order_release);
-            if (hit) return;
+            if (hit) return true;
         }
 
         const uint64_t hard_stale_ns = static_cast<uint64_t>(bp_cfg_.stale_grace_ms) * 1000000ULL;
@@ -400,6 +440,9 @@ private:
                 bp_cache_busy_.clear(std::memory_order_release);
             }
 
+            // Soft pacing is advisory. Never sleep inside the caller's callback.
+            if (immediate) return occ_hard < high_wm;
+
             // Hard 구간(>=80%): 기존 300ms Stale 격리 + 80% Bounded Backpressure 유지 (무손실 안전망)
             if (occ_hard >= high_wm && now_ns < deadline) {
                 backpressureWaits_.fetch_add(1, std::memory_order_relaxed);
@@ -407,10 +450,10 @@ private:
                 continue;
             }
             if (occ_soft < soft_wm || now_ns >= deadline) {
-                return;
+                return true;
             }
             // Soft 구간(기본 35%~80%): 발행 1건당 최대 1회 경량 양보로 Burst Tail 완화 & 느린 앱 전파 축소
-            if (soft_paced_once) return;
+            if (soft_paced_once) return true;
             soft_paced_once = true;
             backpressureWaits_.fetch_add(1, std::memory_order_relaxed);
             if (bp_cfg_.soft_backoff_us > 0) {
@@ -418,17 +461,22 @@ private:
             } else {
                 std::this_thread::yield();
             }
-            return;
+            return true;
         }
     }
 
-    void scheduleDeferredDoorbells(const uint64_t local_mask[2],
+    bool scheduleDeferredDoorbells(const uint64_t local_mask[2],
                                    const std::array<SubSlotRef, MAX_SUBSCRIBERS>& local_refs,
                                    const std::array<uint16_t,   MAX_SUBSCRIBERS>& local_ports,
-                                   uint64_t nowNs) {
+                                   uint64_t nowNs, bool immediate) {
         bool need_notify = false;
         {
-            std::lock_guard<std::mutex> lk(coalesce_mtx_);
+            std::unique_lock<std::mutex> lk(coalesce_mtx_, std::defer_lock);
+            if (immediate) {
+                if (!lk.try_lock()) return false;
+            } else {
+                lk.lock();
+            }
             for (int w = 0; w < 2; ++w) {
                 uint64_t m = local_mask[w];
                 deferred_mask_[w] |= m;
@@ -449,6 +497,7 @@ private:
             }
         }
         if (need_notify) coalesce_cv_.notify_one();
+        return true;
     }
 
     void stopCoalesceWorker() noexcept {

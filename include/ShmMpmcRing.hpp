@@ -248,6 +248,7 @@ public:
             return RobustLockResult::FAILED;
         }
         if (rc != EBUSY) return RobustLockResult::FAILED;
+        if (timeout_ms == 0) return RobustLockResult::TIMEOUT;
 
         struct timespec ts{};
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
@@ -714,11 +715,14 @@ public:
                  const void* data,
                  size_t len,
                  uint32_t flags = 0,
-                 uint32_t lock_timeout_ms = 2000) noexcept {
+                 uint32_t lock_timeout_ms = 2000,
+                 RobustLockResult* lock_result = nullptr) noexcept {
         auto* r = shm_.region();
+        if (lock_result) *lock_result = RobustLockResult::FAILED;
         if (!is_attached() || !data || len == 0 || len > MAX_INLINE_PAYLOAD) return false;
 
         const auto lr = writer_mtx_.lock(lock_timeout_ms);
+        if (lock_result) *lock_result = lr;
         if (lr != RobustLockResult::ACQUIRED && lr != RobustLockResult::RECOVERED) return false;
 
         const uint64_t next_seq = r->write_seq.load(std::memory_order_relaxed) + 1;
@@ -827,7 +831,7 @@ public:
                                uint32_t my_port,
                                uint8_t* out_buf,
                                size_t out_cap,
-                               size_t& out_len) noexcept {
+                               size_t& out_len, uint64_t* out_topic = nullptr) noexcept {
         auto* r = shm_.region();
         if (!r || !out_buf) return PopStatus::EMPTY;
 
@@ -903,6 +907,7 @@ public:
                 return PopStatus::OVERRUN_LAPPED;
             }
 
+            if (out_topic) *out_topic = thash;
             out_len = safe_len;
             ++local_next_seq_;
             return (safe_len > 0) ? PopStatus::OK : PopStatus::SKIPPED_FILTERED;

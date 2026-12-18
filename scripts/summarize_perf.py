@@ -124,6 +124,10 @@ def main():
         for d in mixed:
             st = "PASS" if d.get("pass") else "FAIL"
             det = f"HF:{d['hf_subs']}({d['hf_recv']}/{d['hf_expected']}), LF:{d['lf_subs']}({d['lf_recv']}/{d['lf_expected']}), Idle:{d['idle_subs']}({d['idle_recv']}/{d['idle_expected']}), dur={d.get('duration_s',0)}s"
+            if "rate_met" in d:
+                det += f", route={'sync' if d.get('sync_route') else 'legacy'}, Pub={d.get('hf_published')}/{d.get('hf_target')}, RateMet={d['rate_met']}"
+                if d.get("sync_route"):
+                    det += f", API Avg/P99/Max={d.get('hf_api_avg_us')}/{d.get('hf_api_p99_us')}/{d.get('hf_api_max_us')}us, SendFail={d.get('send_failures')}"
             cpu = f"Total {d['total_cpu_pct']}% / IdleGroup {d['idle_cpu_pct']}% / DB {d['doorbell_pct']}%"
             integ = f"HF_Ov={d['hf_ov']}, Idle_Ov={d['idle_ov']}, BP={d.get('bp_waits',0)}"
             print(f"| mixed | {det} | {cpu} | {integ} | {st} |")
@@ -135,6 +139,10 @@ def main():
         for d in idle:
             st = "PASS" if d.get("pass") else "FAIL"
             det = f"{d['subs']} Subs + 1 Host, wall={d['wall_s']}s"
+            if "rate_met" in d:
+                det += f", route={'sync' if d.get('sync_route') else 'legacy'}, Pub={d.get('hf_published')}/{d.get('hf_target')}, RateMet={d['rate_met']}"
+                if d.get("sync_route"):
+                    det += f", API Avg/P99/Max={d.get('hf_api_avg_us')}/{d.get('hf_api_p99_us')}/{d.get('hf_api_max_us')}us, SendFail={d.get('send_failures')}"
             cpu = f"Total {d['total_cpu_pct']}% ({d['per_proc_cpu_pct']}%/proc)"
             print(f"| idle | {det} | {cpu} | 0 traffic | {st} |")
         print()

@@ -14,7 +14,7 @@
 //   burst-cycle : [시험 6] 13단계(100..60,000건) 일괄 버스트 + 1초 휴지 반복 시험
 
 #include "ShmMpmcRing.hpp"
-#include "IpcRingBridge.hpp"
+#include "SyncTopicRoute.hpp"
 #include "AsyncDispatchQueue.hpp"
 
 #include <algorithm>
@@ -693,6 +693,7 @@ struct RunTracker {
 // 단일 IPC 테스트 노드 (Host / Pub / Sub / PubSub 공용, SHM / UDP 2채널 지원)
 // ============================================================================
 struct NodeOptions {
+    bool sync_route = false;
     int        domain_id          = 77;
     std::string topic_name        = "SensorPoseTopic";
     bool       is_host            = false;
@@ -713,7 +714,8 @@ public:
     explicit TestIpcNode(NodeOptions opt)
         : opt_(std::move(opt)),
           topic_hash_(hash_topic(opt_.topic_name)),
-          my_pid_(current_pid()) {}
+          my_pid_(current_pid()),
+          route_(topic_hash_, opt_.use_shm_ring ? TopicTransport::Ring : TopicTransport::Udp) {}
 
     ~TestIpcNode() { stop(); }
 
@@ -722,6 +724,18 @@ public:
         if (sock_ == SHM_INVALID_NATIVE_SOCKET) return false;
         configure_udp_socket_for_doorbell(sock_, opt_.idle_poll_ms);
         last_timeout_ms_ = opt_.idle_poll_ms;
+        if (opt_.sync_route) {
+#ifdef _WIN32
+            u_long mode = 1;
+            if (::ioctlsocket(sock_, FIONBIO, &mode) != 0) {
+#else
+            const int flags = ::fcntl(sock_, F_GETFL, 0);
+            if (flags < 0 || ::fcntl(sock_, F_SETFL, flags | O_NONBLOCK) != 0) {
+#endif
+                close_sock();
+                return false;
+            }
+        }
 
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
@@ -771,7 +785,7 @@ public:
             peers_.reserve(existing_ports.size() + 8);
             for (uint16_t p : existing_ports) {
                 if (p != 0 && p != my_port_) {
-                    peers_.push_back(patch_.makePeerEntry(p));
+                    add_peer_locked(p);
                 }
             }
         }
@@ -809,7 +823,25 @@ public:
         close_sock();
     }
 
+    uint64_t send_failures() const noexcept { return send_failures_; }
+    const LatencyHistogram& send_latency() const noexcept { return send_latency_; }
+
     bool publish_packet(const void* data, size_t len, bool is_control) {
+        if (opt_.sync_route) {
+            const uint64_t start_ns = steady_now_ns();
+            auto udp = [this](uint16_t port, const void* buf, size_t size) noexcept {
+                return send_udp_loopback_raw(sock_, port, buf, size);
+            };
+            const auto result = route_.trySendStoredPacket(patch_, data, len, is_control, udp);
+            if (!is_control) send_latency_.record_ns(steady_now_ns() - start_ns);
+            if (result.status != SendStatus::Complete) {
+                ++send_failures_;
+                return false;
+            }
+            if (!is_control && !opt_.use_shm_ring)
+                udp_data_published_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
         std::lock_guard<std::mutex> lk(peers_mtx_);
         if (is_control || !opt_.use_shm_ring) {
             for (const auto& peer : peers_) {
@@ -861,7 +893,7 @@ public:
 
     size_t peer_count() {
         std::lock_guard<std::mutex> lk(peers_mtx_);
-        return peers_.size();
+        return opt_.sync_route ? route_.size() : peers_.size();
     }
 
     size_t distinct_publishers_seen() const noexcept { return seen_publishers_.size(); }
@@ -886,6 +918,10 @@ public:
 private:
     void add_peer_locked(uint16_t port) {
         if (port == 0 || port == my_port_) return;
+        if (opt_.sync_route) {
+            route_.registerPeer(patch_, port, opt_.use_shm_ring);
+            return;
+        }
         for (auto& e : peers_) {
             if (e.udp_port == port) {
                 e.slot_ref   = patch_.makePeerEntry(port).slot_ref;
@@ -1058,7 +1094,19 @@ private:
 
     void poll_udp_impl(uint32_t timeout_ms, std::vector<uint8_t>& udp_buf) {
         if (timeout_ms > 0) {
-            if (last_timeout_ms_ != timeout_ms) {
+            if (opt_.sync_route) {
+#ifdef _WIN32
+                fd_set reads;
+                FD_ZERO(&reads);
+                FD_SET(sock_, &reads);
+                timeval tv{static_cast<long>(timeout_ms / 1000),
+                           static_cast<long>((timeout_ms % 1000) * 1000)};
+                if (::select(0, &reads, nullptr, nullptr, &tv) <= 0) return;
+#else
+                pollfd input{sock_, POLLIN, 0};
+                if (::poll(&input, 1, static_cast<int>(timeout_ms)) <= 0) return;
+#endif
+            } else if (last_timeout_ms_ != timeout_ms) {
                 configure_udp_socket_for_doorbell(sock_, timeout_ms);
                 last_timeout_ms_ = timeout_ms;
             }
@@ -1091,8 +1139,7 @@ private:
 
     void recv_loop() {
         std::vector<uint8_t> udp_buf(4096);
-        const uint64_t my_thash = topic_hash_;
-        auto filter  = [my_thash](uint64_t th) noexcept { return th == my_thash; };
+        auto filter = [this](uint64_t th) noexcept { return route_.acceptsRing(th); };
         auto on_recv = [this](const uint8_t* d, size_t l) { handle_packet(d, l, true); };
         auto on_ov   = []() noexcept {};
         auto on_ref  = [this]() { refresh_peers_from_shm(); };
@@ -1126,6 +1173,9 @@ private:
     uint32_t        last_timeout_ms_ = 500;
     ShmNativeSocket sock_            = SHM_INVALID_NATIVE_SOCKET;
     IpcRingBridge   patch_;
+    SyncTopicRoute  route_;
+    uint64_t send_failures_ = 0;
+    LatencyHistogram send_latency_;
     PeerRegistry    peer_reg_;
 
     std::mutex                 peers_mtx_;
@@ -1234,6 +1284,7 @@ inline void pace_until_ns(uint64_t target_ns, uint32_t pace_quantum_us = 200) no
 // CLI 파싱
 // ============================================================================
 struct Config {
+    bool sync_route = false;
     std::string role       = "bench";
     int         domain_id  = 77;
     std::string topic      = "SensorPoseTopic";
@@ -1339,6 +1390,7 @@ void print_usage(const char* prog) {
         << "  --bp-soft-pct <pct>        Soft backpressure pacing % (default: 35, 0=off)\n"
         << "  --bp-soft-grace-ms <ms>    Soft-tier stale grace ms (default: 0=follow 300ms)\n"
         << "  --no-backpressure          Disable bounded backpressure\n"
+        << "  --sync-route               Mixed: single-attempt synchronous routing after storage\n"
         << "  --via-async-queue          Route publish through AsyncDispatchQueue\n"
         << "  --stats-file <path>        Output machine-readable stats file\n"
         << "  --quiet                    Reduce per-process logs\n";
@@ -1402,6 +1454,7 @@ Config parse_args(int argc, char* argv[]) {
         else if (a == "--bp-soft-pct")        c.bp_soft_pct      = static_cast<uint32_t>(std::stoul(need()));
         else if (a == "--bp-soft-grace-ms")   c.bp_soft_grace_ms = static_cast<uint32_t>(std::stoul(need()));
         else if (a == "--no-backpressure")    c.bp_enabled       = false;
+        else if (a == "--sync-route")         c.sync_route = true;
         else if (a == "--mixed-sizes")        c.mixed_sizes      = true;
         else if (a == "--via-async-queue")    c.via_async_queue  = true;
         else if (a == "--mark-ready")         c.mark_ready       = true;
@@ -1411,6 +1464,10 @@ Config parse_args(int argc, char* argv[]) {
         else if (a == "--quiet")              c.quiet            = true;
         else if (a == "--stats-file")         c.stats_file       = need();
         else if (a == "--help" || a == "-h") { print_usage(argv[0]); std::exit(0); }
+    }
+    if (c.sync_route && (c.via_async_queue || (c.role != "mixed" && c.role != "pub"))) {
+        std::cerr << "--sync-route requires mixed or pub without --via-async-queue\n";
+        std::exit(1);
     }
     if (c.role == "sup")  c.role = "sub";
     if (c.role == "host") c.role = "agent";
@@ -1423,6 +1480,7 @@ Config parse_args(int argc, char* argv[]) {
 
 NodeOptions make_node_options(const Config& cfg, bool is_host) {
     NodeOptions o;
+    o.sync_route = cfg.sync_route;
     o.domain_id                 = cfg.domain_id;
     o.topic_name                = cfg.topic;
     o.is_host                   = is_host;
@@ -1491,6 +1549,11 @@ void write_stats_file(const std::string& path,
         << " RSS_KB " << res.rss_kb
         << " PSS_KB " << res.pss_kb << "\n";
 
+    if (node.send_latency().count() || node.send_failures()) {
+        ofs << "SEND " << node.send_failures() << " ";
+        node.send_latency().write_compact(ofs);
+        ofs << "\n";
+    }
     for (const auto& pr : pub_runs) {
         ofs << "PUBRUN " << pr.run_id << " " << pr.stage_id << " " << pr.target_rate << " "
             << pr.msg_size << " " << pr.count << " " << pr.target_count << " "
@@ -1523,6 +1586,8 @@ void write_stats_file(const std::string& path,
 }
 
 struct ParsedStats {
+    uint64_t send_failures = 0;
+    std::shared_ptr<LatencyHistogram> send_latency;
     std::string role;
     uint32_t pid = 0;
     uint16_t port = 0;
@@ -1552,6 +1617,10 @@ ParsedStats load_stats_file(const std::string& path) {
                 >> k >> ps.ov_sk >> k >> ps.bp_waits
                 >> k >> ps.max_occ >> k >> ps.pubs_seen
                 >> k >> ps.cpu_us >> k >> ps.rss_kb >> k >> ps.pss_kb;
+        } else if (tag == "SEND") {
+            iss >> ps.send_failures;
+            ps.send_latency = std::make_shared<LatencyHistogram>();
+            ps.send_latency->read_compact(iss);
         } else if (tag == "PUBRUN") {
             PubRunRecord pr;
             iss >> pr.run_id >> pr.stage_id >> pr.target_rate >> pr.msg_size >> pr.count >> pr.target_count
@@ -1905,7 +1974,10 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
 
     auto send_one = [&](const std::vector<uint8_t>& p, LatencyHistogram* api_hist) {
         const uint64_t a0 = steady_now_ns();
-        if (async_q) {
+        if (cfg.sync_route) {
+            // Count a failed admission once. Never retry a partial UDP fanout.
+            node.publish_packet(p.data(), p.size(), false);
+        } else if (async_q) {
             while (!async_q->Enqueue(cfg.topic, p.data(), p.size(), false)) {
                 if (g_sig_stop.load(std::memory_order_relaxed) || node.is_stop_signaled()) break;
                 std::this_thread::yield();
@@ -2039,7 +2111,7 @@ int run_pub(const Config& cfg, bool continuous_mode = false) {
     node.stop();
     auto sums = node.collect_summaries_after_stop(true);
     write_stats_file(cfg.stats_file, cfg.role, node, sums, pub_runs, res);
-    return 0;
+    return node.send_failures() ? 1 : 0;
 }
 
 int run_pub_sustained_worker(const Config& cfg) {
@@ -3242,7 +3314,10 @@ int run_mixed_suite(const Config& cfg) {
 #endif
     const std::string dom_s   = std::to_string(cfg.domain_id);
     const uint32_t total_rate = (cfg.rate > 0) ? cfg.rate : 10000;
-    const uint32_t per_hf_pub = std::max<uint32_t>(500, total_rate / static_cast<uint32_t>(std::max(1, cfg.hf_pubs)));
+    if (cfg.duration_s <= 0 || cfg.hf_pubs <= 0 || cfg.hf_subs <= 0 ||
+        static_cast<uint32_t>(cfg.hf_pubs) > total_rate) return 1;
+    const uint32_t per_hf_pub = total_rate / static_cast<uint32_t>(cfg.hf_pubs);
+    const uint32_t remainder = total_rate % static_cast<uint32_t>(cfg.hf_pubs);
     const std::string dur_s   = std::to_string(cfg.duration_s + 30);
 
     std::cout << "==========================================================================================================\n"
@@ -3294,14 +3369,18 @@ int run_mixed_suite(const Config& cfg) {
     const uint32_t total_expected_subs = static_cast<uint32_t>(cfg.hf_subs + cfg.lf_subs + cfg.idle_subs);
     wait_for_ready_subs_barrier(cfg.domain_id, total_expected_subs, 15000);
 
+    auto launch = [&](std::vector<std::string> args, const char* role, const std::string& file) {
+        if (cfg.sync_route) args.push_back("--sync-route");
+        return spawn_self(cfg.exe_path, args, role, file);
+    };
     std::vector<ChildProc> hf_pubs;
     for (int i = 0; i < cfg.hf_pubs; ++i) {
         std::string sf = base_tmp + dom_s + "_hf_pub_" + std::to_string(i) + ".txt";
         std::remove(sf.c_str());
-        hf_pubs.push_back(spawn_self(cfg.exe_path,
+        hf_pubs.push_back(launch(
             {"--role", "pub", "--domain", dom_s, "--topic", "TopicHighFreq",
              "--channel", "shm", "--count", "0", "--mixed-sizes",
-             "--rate", std::to_string(per_hf_pub),
+             "--rate", std::to_string(per_hf_pub + (static_cast<uint32_t>(i) < remainder ? 1u : 0u)),
              "--coalesce-us", std::to_string(cfg.coalesce_us),
              "--coalesce-min-peers", std::to_string(cfg.coalesce_min_peers),
              "--bp-soft-pct", std::to_string(cfg.bp_soft_pct),
@@ -3315,7 +3394,7 @@ int run_mixed_suite(const Config& cfg) {
     const uint32_t lf_count = static_cast<uint32_t>(std::max(5, cfg.duration_s * 5));
     std::string lf_pub_sf = base_tmp + dom_s + "_lf_pub.txt";
     std::remove(lf_pub_sf.c_str());
-    ChildProc lf_pub = spawn_self(cfg.exe_path,
+    ChildProc lf_pub = launch(
         {"--role", "pub", "--domain", dom_s, "--topic", "TopicLowFreq",
          "--channel", "udp", "--sizes", "256", "--counts", std::to_string(lf_count),
          "--rate", "5", "--warmup-ms", "50", "--quiet", "--stats-file", lf_pub_sf},
@@ -3326,7 +3405,7 @@ int run_mixed_suite(const Config& cfg) {
 
     std::string idle_pub_sf = base_tmp + dom_s + "_idle_pub.txt";
     std::remove(idle_pub_sf.c_str());
-    ChildProc idle_pub = spawn_self(cfg.exe_path,
+    ChildProc idle_pub = launch(
         {"--role", "pub", "--domain", dom_s, "--topic", "TopicIdleSporadic",
          "--channel", "udp", "--sizes", "128", "--counts", "1",
          "--rate", "0", "--warmup-ms", "50", "--quiet", "--stats-file", idle_pub_sf},
@@ -3341,6 +3420,8 @@ int run_mixed_suite(const Config& cfg) {
     signal_domain_stop_and_wait(cfg.domain_id, all_subs, &host, 3000);
     const double wall_sec = std::max(1e-6, static_cast<double>(steady_now_ns() - wall_t0) / 1e9);
 
+    LatencyHistogram send_latency;
+    uint64_t send_failures = 0;
     uint64_t hf_pub_total = 0, hf_db_total = 0, hf_bp_total = 0;
     uint64_t total_cpu_us = 0, idle_cpu_us = 0;
     ParsedStats host_st = load_stats_file(host_sf);
@@ -3349,6 +3430,8 @@ int run_mixed_suite(const Config& cfg) {
 
     for (auto& p : hf_pubs) {
         ParsedStats st = load_stats_file(p.stats_file);
+        if (st.send_latency) send_latency.merge(*st.send_latency);
+        send_failures += st.send_failures;
         hf_pub_total += st.pub;
         hf_db_total  += st.doorbell;
         hf_bp_total  += st.bp_waits;
@@ -3358,6 +3441,7 @@ int run_mixed_suite(const Config& cfg) {
     ParsedStats lf_pub_st   = load_stats_file(lf_pub_sf);   std::remove(lf_pub_sf.c_str());
     ParsedStats idle_pub_st = load_stats_file(idle_pub_sf); std::remove(idle_pub_sf.c_str());
     total_cpu_us += lf_pub_st.cpu_us + idle_pub_st.cpu_us;
+    send_failures += lf_pub_st.send_failures + idle_pub_st.send_failures;
 
     uint64_t hf_recv = 0, hf_ov = 0, hf_corrupt = 0;
     uint64_t lf_recv = 0, lf_ov = 0, lf_corrupt = 0;
@@ -3370,10 +3454,10 @@ int run_mixed_suite(const Config& cfg) {
         total_cpu_us += st.cpu_us;
         if (all_subs[i].role == "hf_sub") {
             hf_recv += st.recv; hf_ov += st.ov_ev; hf_corrupt += st.corrupt;
-            if (st.recv > 0 && st.corrupt == 0 && st.self_echo == 0) ++hf_ok;
+            if (st.recv == hf_pub_total && st.recv > 0 && st.corrupt == 0 && st.self_echo == 0) ++hf_ok;
         } else if (all_subs[i].role == "lf_sub") {
             lf_recv += st.recv; lf_ov += st.ov_ev; lf_corrupt += st.corrupt;
-            if (st.recv >= lf_count && st.corrupt == 0) ++lf_ok;
+            if (st.recv == lf_count && st.corrupt == 0) ++lf_ok;
         } else {
             idle_recv += st.recv; idle_ov += st.ov_ev; idle_corrupt += st.corrupt;
             idle_cpu_us += st.cpu_us;
@@ -3389,7 +3473,11 @@ int run_mixed_suite(const Config& cfg) {
     const double   db_pct        = hf_expected
         ? (100.0 * static_cast<double>(hf_db_total) / static_cast<double>(hf_expected)) : 0.0;
 
-    const bool pass = (hf_corrupt == 0 && lf_corrupt == 0 && idle_corrupt == 0) &&
+    const uint64_t target = static_cast<uint64_t>(total_rate) * cfg.duration_s;
+    const bool rate_met = target > 0 && static_cast<double>(hf_pub_total) >= 0.99 * static_cast<double>(target);
+    const bool pass = rate_met && send_failures == 0 &&
+                      (!cfg.sync_route || send_latency.count() == hf_pub_total) &&
+                      (hf_corrupt == 0 && lf_corrupt == 0 && idle_corrupt == 0) &&
                       (hf_ok == cfg.hf_subs) &&
                       (lf_ok == cfg.lf_subs) &&
                       (idle_ok == cfg.idle_subs) &&
@@ -3415,6 +3503,14 @@ int run_mixed_suite(const Config& cfg) {
     std::cout << "PERF_JSON {\"test\":\"mixed\",\"hf_subs\":" << cfg.hf_subs
               << ",\"lf_subs\":" << cfg.lf_subs << ",\"idle_subs\":" << cfg.idle_subs
               << ",\"duration_s\":" << cfg.duration_s
+              << ",\"sync_route\":" << (cfg.sync_route ? "true" : "false")
+              << ",\"hf_target\":" << target << ",\"hf_published\":" << hf_pub_total
+              << ",\"rate_met\":" << (rate_met ? "true" : "false")
+              << ",\"send_failures\":" << send_failures
+              << ",\"hf_api_samples\":" << send_latency.count()
+              << ",\"hf_api_avg_us\":" << send_latency.avg_us()
+              << ",\"hf_api_p99_us\":" << send_latency.percentile_us(0.99)
+              << ",\"hf_api_max_us\":" << send_latency.max_us()
               << ",\"hf_recv\":" << hf_recv << ",\"hf_expected\":" << hf_expected
               << ",\"lf_recv\":" << lf_recv << ",\"lf_expected\":" << lf_expected
               << ",\"idle_recv\":" << idle_recv << ",\"idle_expected\":" << idle_expected
@@ -3696,6 +3792,58 @@ int run_idle_suite(const Config& cfg) {
     return pass ? 0 : 1;
 }
 
+// Exercise two topic routes on one bridge, including a legacy UDP peer on
+// the high-frequency topic. The callback represents nonblocking UDP delivery.
+int run_route_check(const Config& cfg) {
+    ShmMapping::unlink_posix_if_needed(cfg.domain_id);
+    IpcRingBridge host, peer;
+    bool pass = host.start(cfg.domain_id, 31001, true) &&
+                peer.start(cfg.domain_id, 31002, false);
+    if (pass) {
+        const auto hi = hash_topic("route-high");
+        const auto lo = hash_topic("route-low");
+        SyncTopicRoute high(hi, TopicTransport::Ring), low(lo, TopicTransport::Udp);
+        high.registerPeer(host, 31002, true);
+        high.registerPeer(host, 31003, false);
+        low.registerPeer(host, 31002, true);
+        const uint32_t packet = 0x12345678u;
+        size_t legacy = 0, low_udp = 0;
+        auto udp = [&](uint16_t port, const void*, size_t len) {
+            if (len == 1) return true;
+            if (port == 31003) { ++legacy; return true; }
+            if (port == 31002) { ++low_udp; return true; }
+            return false;
+        };
+        const auto a = high.trySendStoredPacket(host, &packet, sizeof(packet), false, udp);
+        const auto b = low.trySendStoredPacket(host, &packet, sizeof(packet), false, udp);
+        uint64_t read_topic = 0;
+        uint32_t read_packet = 0;
+        size_t length = 0;
+        auto filter = [&](uint64_t topic) { return high.acceptsRing(topic) || low.acceptsRing(topic); };
+        const auto popped = peer.bus().try_pop_filtered(filter, current_pid(), 31002,
+            reinterpret_cast<uint8_t*>(&read_packet), sizeof(read_packet), length, &read_topic);
+        pass = a.complete() && a.ring_published && a.udp_sent == 1 &&
+               b.complete() && !b.ring_published && b.udp_sent == 1 &&
+               legacy == 1 && low_udp == 1 && popped == PopStatus::OK &&
+               read_topic == hi && read_packet == packet && length == sizeof(packet) &&
+               host.publishedCount() == 1;
+        auto fail_udp = [](uint16_t, const void*, size_t len) { return len == 1; };
+        const auto partial = high.trySendStoredPacket(host, &packet, sizeof(packet), false, fail_udp);
+        pass = pass && partial.status == SendStatus::UdpFailure && partial.ring_published &&
+               partial.udp_failed == 1 && !partial.retryable();
+        high.unregisterPeer(31003);
+        const auto control = high.trySendStoredPacket(host, &packet, sizeof(packet), true, udp);
+        pass = pass && control.complete() && !control.ring_published && control.udp_sent == 1 &&
+               host.publishedCount() == 2;
+    }
+    peer.stop();
+    host.stop();
+    ShmMapping::unlink_posix_if_needed(cfg.domain_id);
+    std::cout << "PERF_JSON {\"test\":\"route_check\",\"pass\":"
+              << (pass ? "true" : "false") << "}\n";
+    return pass ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -3711,6 +3859,7 @@ int main(int argc, char* argv[]) {
     if (cfg.role == "pub-sustained")   return run_pub_sustained_worker(cfg);
     if (cfg.role == "pub-burst-cycle") return run_pub_burst_cycle_worker(cfg);
     if (cfg.role == "bench")           return run_bench_suite(cfg);
+    if (cfg.role == "route-check")     return run_route_check(cfg);
     if (cfg.role == "mixed")           return run_mixed_suite(cfg);
     if (cfg.role == "chaos")           return run_chaos_suite(cfg);
     if (cfg.role == "idle")            return run_idle_suite(cfg);
