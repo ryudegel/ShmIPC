@@ -71,6 +71,26 @@ python3 scripts/summarize_perf.py perf_logs/*.jsonl
 
 ---
 
+## 실제 송수신 혼재 IPC 시험
+
+`--role topology --duplex`는 모든 응용 프로세스가 UDP 저빈도 토픽을 발행하고 다른 응용의 토픽을 구독하는 동시에 일부 또는 전체 응용이 SHM 고빈도 토픽을 송수신하는 시험이다. 응용 수에는 발행자와 구독자가 중복 포함되며 관리 프로세스는 제외된다.
+
+```bash
+./build/shm_ring_test --role topology --duplex --apps 100 --pubs 5 \
+  --hf-topics 20 --topo-hf-receivers 100 --overlap 3 --lf-topics 20 \
+  --lf-rate 20 --topology-layout hotspot --rate 25000 --duration 5
+```
+
+- `--pubs`: HF 발행 응용 수 (0~apps). `--rate`: HF 전체 합산 발행률.
+- `--topo-hf-receivers`: HF 구독 응용 수. `--overlap`: HF 구독 응용당 HF 토픽 수.
+- `--lf-rate`: 응용별 LF 발행률의 상한. balanced는 균일, hotspot은 토픽·발행자별 편중 및 LF 발행률 차이를 적용한다.
+- 순수 UDP 조건은 `--pubs 0 --rate 0 --topo-hf-receivers 0`으로 실행한다 (HF 토픽은 미사용).
+- 토픽별 기대 수신량에서 자기 송신을 제외하고, 모든 응용의 실제 송수신 여부 및 정확한 발행·수신 건수를 검증한다. 송신 거부와 각 채널의 수신 P99를 분리 기록한다.
+- 등록 완료 후 정속 운용 시험이며, 실제 토픽 분포와 발생 시점은 결정론적으로 재현한다. 동적 등록 및 기존 burst-cycle 시험은 별도 조건이다.
+- 이전 단방향 위주 topology 시험은 `--duplex` 없이 실행할 수 있다.
+
+---
+
 ## 문서 안내
 
 - [`docs/DESIGN_AND_REVIEW.md`](docs/DESIGN_AND_REVIEW.md): v3.1(Run `50229705310`) 기준선 및 v3.2 개선 설계·검증 결과

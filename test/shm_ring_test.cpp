@@ -1285,6 +1285,9 @@ inline void pace_until_ns(uint64_t target_ns, uint32_t pace_quantum_us = 200) no
 // ============================================================================
 struct Config {
     int apps=20, hf_topics=1, overlap=1, node_index=-1;
+    bool topology_duplex = false;
+    int topo_hf_receivers = -1, topo_lf_topics = 4, topo_lf_rate = 5;
+    std::string topo_layout = "balanced";
     bool sync_route = false;
     std::string role       = "bench";
     int         domain_id  = 77;
@@ -1362,6 +1365,7 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " --role <host|agent|pub|sub|sup|pubsub|bench|mixed|chaos|idle|sustained|burst-cycle> [options]\n"
         << "  --role topology --apps N --hf-topics N --overlap N --pubs N\n"
+        << "  --duplex --topo-hf-receivers N --lf-topics N --lf-rate N --topology-layout balanced|hotspot\n"
         << "  --domain <id>              SHM domain id (default: 77)\n"
         << "  --topic <name>             Topic name (default: SensorPoseTopic)\n"
         << "  --channel <shm|udp>        Transport channel for pub/sub (default: shm)\n"
@@ -1411,6 +1415,11 @@ Config parse_args(int argc, char* argv[]) {
             return argv[++i];
         };
         if      (a == "--role")               c.role             = need();
+        else if (a == "--duplex") c.topology_duplex=true;
+        else if (a == "--topo-hf-receivers") c.topo_hf_receivers=std::stoi(need());
+        else if (a == "--lf-topics") c.topo_lf_topics=std::stoi(need());
+        else if (a == "--lf-rate") c.topo_lf_rate=std::stoi(need());
+        else if (a == "--topology-layout") c.topo_layout=need();
         else if (a == "--apps") c.apps=std::stoi(need());
         else if (a == "--hf-topics") c.hf_topics=std::stoi(need());
         else if (a == "--overlap") c.overlap=std::stoi(need());

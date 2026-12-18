@@ -147,13 +147,21 @@ def main():
             print(f"| idle | {det} | {cpu} | 0 traffic | {st} |")
         print()
 
-    topology = [r for r in recs if r.get("test") == "topology"]
+    topology = [r for r in recs if r.get("test") == "topology" and not r.get("duplex")]
     if topology:
         print("### Topology (applications, publishers, topic memberships)\n")
         print("| Apps | Pubs | Topics | Overlap | Coal min | Rate | Published | Recv/Expected | SendFail (Writer/BP) | API P99/Max us | CPU us | PSS KB | Status |")
         print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
         for d in topology:
             print(f"| {d['apps']} | {d['pubs']} | {d['topics']} | {d['overlap']} | {d['coalesce_min_peers']} | {d['rate']} | {d['published']} | {d['received']}/{d['expected']} | {d['send_failures']} ({d.get('writer_busy',0)}/{d.get('bp_rejected',0)}) | {d['api_p99_us']}/{d['api_max_us']} | {d['cpu_us']} | {d['total_pss_kb']} | {'PASS' if d['pass'] else 'FAIL'} |")
+        print()
+    duplex = [r for r in recs if r.get("test") == "topology" and r.get("duplex")]
+    if duplex:
+        print("### Duplex IPC (every application sends and receives)\n")
+        print("| Apps (Tx/Rx OK) | HF pubs/subs | HF/LF topics | Layout | Coal min | HF rate | HF/LF published | LF recv/expected | Total recv/expected | HF/LF P99 us | Tx fail (Writer/BP) | CPU us | PSS KB | Status |")
+        print("|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        for d in duplex:
+            print(f"| {d['apps']} ({d['duplex_nodes']}) | {d['pubs']}/{d['hf_receivers']} | {d['topics']}/{d['lf_topics']} | {d['layout']} | {d['coalesce_min_peers']} | {d['rate']} | {d['published']}/{d['lf_published']} | {d['lf_received']}/{d['lf_expected']} | {d['received']}/{d['expected']} | {d['hf_p99_us']}/{d['lf_p99_us']} | {d['send_failures']} ({d['writer_busy']}/{d['bp_rejected']}) | {d['cpu_us']} | {d['total_pss_kb']} | {'PASS' if d['pass'] else 'FAIL'} |")
         print()
     return 0
 
