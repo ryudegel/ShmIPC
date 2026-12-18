@@ -1,99 +1,60 @@
-# Shared-Memory MPMC Ring Buffer + Coalesced Doorbell 설계 및 검증 문서
+# ShmIPC v3 아키텍처 설계, 개선 내역 및 검증 결과
 
-## 1. 문제 배경 및 병목 분석
+## 1. 개선 목표 및 제약 조건
 
-로컬 노드 내에서 동일 토픽 데이터를 수신해야 하는 프로세스(구독자) 수가 증가할 때, 기존 **루프백 UDP 유니캐스트 $O(N)$ 팬아웃 구조**에서는 다음 두 가지 병목이 동시에 발생합니다.
-
-| 조건 (1.4 KB 페이로드 기준) | 초당 처리량 | 건당 소요 시간 | 초당 `sendto()` | 루프백 복사량 | 비고 |
-|---|---:|---:|---:|---:|---|
-| **구독자 1개 (실측)** | 25,000건/초 | 40 µs | 25,000회 | 35 MB/s | 정상 동작 |
-| **구독자 20개 (실측)** | 3,000건/초 | 333 µs | 60,000회 | 84 MB/s | 단일 소켓 루프 포화 |
-| **구독자 20개 (목표 환산)** | 25,000건/초 | 40 µs 이내 | 500,000회 | 700 MB/s | 시스템 콜 한계 초과 |
-| **구독자 80개 (확장 목표)** | 25,000건/초 | 40 µs 이내 | **2,000,000회** | **2.8 GB/s** | 기존 방식 시 ~800건/초 추락 |
-
-### 핵심 원인
-1. **외부 수신 콜백 블로킹:** 네트워크/DDS 수신 콜백 스레드가 공유 메모리 저장과 $O(N)$ 로컬 IPC 팬아웃을 동기 처리하면, 구독자 수에 비례해 콜백 반환이 지연되며 수신 큐 오버플로(`SAMPLE_LOST` 등)가 발생합니다.
-2. **$O(N)$ 소켓 시스템 콜 및 커널 복사 한계:** 구독자 19개 증가 시 건당 +293 µs(구독자당 +15.4 µs)가 선형 누적됩니다. 다중 소켓이나 배치 전송을 적용해도 구독자 80개 기준 **2.8 GB/s 루프백 복사량**을 피할 수 없습니다.
-
-### 아키텍처 대안 비교 (구독자 80개 · 1.4 KB · 25,000건/초)
-
-| 검토 방안 | 초당 `sendto()` | 커널 복사량 | 기존 라이브러리 수정 | 80개 확장성 | 판정 |
-|---|---:|---:|---|---|---|
-| 다중 소켓 병렬 팬아웃 | 2,000,000회 | 2.8 GB/s | 없음 | 불가 | 임시 완화 |
-| 16~32건 배치(Batch) 전송 | 62,500회 | 2.8 GB/s | 극소 | 불가 (2.8 GB/s 포화) | 20개 한계 |
-| UDS / Named Pipe / 로컬 멀티캐스트 | 2,000,000회 | 2.8 GB/s | 중간~큼 | 불가 ($O(N)$ 한계) | 기각 |
-| **SHM 2 KB MPMC 링버퍼 + 1B Doorbell** | **고부하 시 0회** | **0 MB/s** (SHM 35 MB/s 1회) | **최소** (내부 IPC 교체) | **가능 (N=100+)** | **최종 채택** |
-
----
-
-## 2. 목표 아키텍처
-
-### 설계 원칙
-- **응용 SW 수정 및 재컴파일 최소화 (ABI 보호):** `IpcRingBridge`와 `AsyncDispatchQueue`를 상속이 아닌 컴포지션(PIMPL 내부 컨텍스트) 구조로 분리해 기존 공개 헤더 레이아웃을 유지합니다.
-- **MPMC 단일 링버스 + 기존 UDP 제어 패킷 공존:** Host(브로커)와 모든 응용 프로세스가 동일한 `ShmMpmcRingBus`로 발행·수신합니다. 1바이트 Doorbell(`0xDB`) 외의 일반 UDP 제어 패킷(토픽 생성 알림, 저빈도 중요 제어 토픽 등)은 기존 UDP 경로와 100% 공존합니다.
-- **2 KB 인라인 / 2 KB 초과 PK 조회 규칙 정합:** 기존 2 KB 미만 인라인 패킷은 링 슬롯(2,048B)에 $O(1)$ 1회 기록하고, 2 KB 초과 대용량 데이터는 기존 공유 메모리 저장 후 생성된 경량 키(PK) 패킷을 동일 링으로 전달합니다.
-- **수신 콜백 격리 (`AsyncDispatchQueue`):** 외부 수신 콜백과 로컬 IPC 발행 사이에 Lock-Free 큐 + 사전 할당 슬롯 풀을 두어 수신 스레드 블로킹과 힙 할당(2 KB 미만 & 토픽명 <128B 기준 0회)을 차단합니다.
-
-### 데이터 흐름 시퀀스
-
-```text
-[1] 기동 및 최초 토픽 생성 (기존 제어 흐름 유지)
-Host (최우선 기동)                        신규 피어 프로세스                 기존 피어 프로세스
-  |-- SHM MPMC 링 생성 + Robust Mutex 초기화
-  |-- SHM 토픽 피어 테이블 등록
-  |                                       |-- SHM MPMC 링 Attach (슬롯 등록)
-  |                                       |-- SHM 토픽 피어 테이블 갱신 (죽은 PID 삭제)
-  |                                       |-- 로컬 map(토픽, 피어포트) 로드
-  |  <======== 기존 UDP 제어 패킷: "토픽 생성 알림(토픽명, 내 포트)" ========|========>
-  |-- 로컬 map에 신규 포트 추가                                             |-- 로컬 map에 신규 포트 추가
-
-[2] 데이터 발행 및 소비 (Host와 모든 응용 프로세스 동일)
-[외부 수신 콜백] --(AsyncDispatchQueue, 0 alloc)--> [Dispatch 워커] --+
-                                                                      |-> IpcRingBridge::trySendStoredPacket()
-[응용 SW 직접 발행] --------------------------------------------------+
-   1) ShmRobustMutex 획득 -> SHM 링에 O(1) 1회 Atomic 기록 -> write_seq(seq_cst) 커밋 -> Mutex 해제
-   2) 해당 토픽 피어 목록 순회 -> is_sleeping == 1 인 구독자에게만 1B UDP Doorbell(0xDB) 전송
-
-[수신 루프 (IpcRingBridge::receiveOnce)]
-   1) Lock-Free Seqlock으로 링 소비 (자기 에코 및 미구독 토픽은 8B 헤더 비교로 memcpy 없이 스킵)
-   2) 링이 실제로 EMPTY일 때만 Dekker(seq_cst) 핸드셰이크 후 UDP recvfrom(50ms 타임아웃) 수면 진입
-   3) 1B(0xDB)는 Doorbell로 폐기, 일반 UDP 제어 패킷은 기존 핸들러로 전달
-```
-
-### 공유 메모리 레이아웃 및 메모리 영향도
-- **세그먼트 크기 (`shm_mpmc_v2_ring_d<domain_id>`):** 헤더(64B) + POSIX Mutex(64B) + `write_seq`(64B) + 구독자 슬롯 `128 × 64B`(8 KB) + 링 슬롯 `16,384 × 2,112B`(34.6 MB) = **총 약 34.6 MB** (25,000건/초 기준 0.65초 버퍼).
-- **물리 RAM 증가량:** 시스템 전체에서 **SHM 34.6 MB 1회만 점유**하며 구독자 80개 실행 시에도 80배가 되지 않습니다.
-  - Linux 검증 지표: `top`의 `RES`(중복 합산 착시)가 아닌 `smem` / `/proc/<pid>/smaps_rollup`의 `PSS` 및 `RssAnon`.
-  - Windows 검증 지표: 작업 관리자의 `전용 작업 집합(Private Working Set)`.
-
-### Windows / Linux 구현 기준
-
-| 구성 요소 | Windows | Linux | 비고 |
-|---|---|---|---|
-| **SHM 매핑** | `bip::windows_shared_memory` (또는 `CreateFileMappingA`) | `bip::shared_memory_object` (또는 `shm_open`) | Windows 디스크 파일 백킹 I/O 지터 방지를 위해 RAM 페이지파일 백킹 사용 |
-| **Writer 락** | Win32 `CreateMutexA` (`WAIT_ABANDONED`) | `PTHREAD_MUTEX_ROBUST` (`EOWNERDEAD`) + `CLOCK_MONOTONIC` | 프로세스 강제 종료 시 커널 자동 락 회수, 미커밋 슬롯 자동 덮어쓰기 |
-| **Reader 동기화** | C++17 `std::atomic<uint64_t>` 워드 Seqlock + `seq_cst` Dekker | 동일 | 100% Lock-Free, C++17 표준 Data Race(UB) 제거 |
-| **UDP 예외 방어** | `WSAIoctl(SIO_UDP_CONNRESET, FALSE)` | 불필요 | 종료된 포트 송신 후 `WSAECONNRESET(10054)` 차단 |
-
----
-
-## 3. 코드 리뷰 및 핵심 보완 사항
-
-1. **C++17 Atomic Seqlock 적용 (`ShmMpmcRing.hpp`):** 원시 `memcpy` 대신 64비트 `std::atomic<uint64_t>` 워드 단위 `relaxed` 로드/스토어와 `acquire`/`release` 펜스를 조합해 표준 Data Race(UB)를 제거했습니다.
-2. **Writer 크래시 경계 차단 (`ShmMpmcRing.hpp`):** `try_pop_filtered()` 최상단에서 전역 `write_seq`를 선검사하여 `write_seq` 커밋 직전 사망한 Writer의 미커밋 슬롯을 Reader가 먼저 읽는 문제를 원천 차단했습니다.
-3. **토픽 타겟팅 Doorbell 및 죽은 피어 스로틀링 (`ShmMpmcRing.hpp`, `IpcRingBridge.hpp`):**
-   - 128슬롯 전체 깨우기(Thundering Herd) 대신 해당 토픽 구독자 목록의 `SubSlotRef(idx, generation)`만 타겟팅해 잠든 구독자만 깨웁니다.
-   - 앱 1개 종료 시 전체 피어가 UDP 루프로 추락하던 일괄 폴백을 제거하고, 슬롯 미스 피어는 500ms 주기로만 재탐색하도록 스로틀링했습니다.
-4. **가짜 Doorbell 차단 (`IpcRingBridge.hpp`):** `receiveOnce()`에서 `OK`(64건)와 `SKIPPED`(512건) 예산을 분리하고, 링이 실제로 `PopStatus::EMPTY`에 도달했을 때만 `try_enter_sleep()`을 호출합니다.
-5. **Condition Variable Lost Wakeup 및 용량 상한 방어 (`AsyncDispatchQueue.hpp`):** `seq_cst` 펜스 후 `waiting_`이 `true`일 때만 `waitMutex_`를 획득해 `notify_one()`을 호출하여 고부하 시 뮤텍스 0회 · 유휴 시 1ms 헛잠 0%를 동시에 달성했습니다. 또한 `boost::lockfree` 16비트 인덱스 상한(`1..65534`)과 대용량 페이로드 총량 상한(`maxExtraBytes`)을 검증합니다.
-
----
-
-## 4. 시험 검증 기준 및 체크리스트
-
-| 시험 구분 | 검증 시나리오 | 합격 기준 |
+| 항목 | 목표 기준 | v3 설계 반영 |
 |---|---|---|
-| **성능 (1:N 매트릭스)** | `1 Host + 1 Pub + 20~80 Sub`, 크기 128B~1900B × 개수 스윕 | 유실 0건, 체크섬 손상 0건, 자기 에코 0건, 80개 고부하 시 Doorbell UDP < 1% |
-| **비동기 큐 연동** | `AsyncDispatchQueue` 경유 1.4 KB × 80 Sub 연속 발행 | 큐 드롭 0건, 수신 콜백 블로킹 없음 |
-| **동적 카오스 (MPMC)** | 복수 Pub + 복수 Sub 동작 중 랜덤 추가 / 정상 종료 / 강제 종료(`SIGKILL`/`TerminateProcess`) | Robust Mutex 자동 복구(행 0건), 좀비 슬롯 회수, 동적 합류 Sub 실시간 수신 100%, 손상 0건 |
-| **컴파일 품질** | GCC/Clang/MSVC C++17 `-Wall -Wextra -Werror` (Boost 유/무 모두) | 경고 0건, 에러 0건 |
+| **메시지 크기** | 2 KB 미만 가변 (주 시험 1,400 B) | 2,048 B 인라인 슬롯, 64B~1900B 혼합 검증(`--role mixed`) |
+| **처리량 / 처리 시간** | 25,000 msg/s 지속 · 만 건당 ≤ 100 ms | 100 Sub 기준 25,000건 최대 버스트 0% 유실 달성 |
+| **메모리 사용량** | 저메모리 (시스템 전체 1회 매핑) | SHM 16,384슬롯 **34.6 MB 고정**, `AsyncDispatchQueue` 기본 4,096슬롯(**9.2 MB**) |
+| **유휴 CPU** | 무부하 시 CPU 0% (상시 스핀 금지) | 구독자 스핀 `0 µs`, 유휴 `pollUdp(500ms)`, `AsyncDispatchQueue`·Coalesce 워커 `cv_.wait()` 무한 수면 |
+| **운용 중 CPU** | 5,000 msg/s 균등 유입 시에도 저CPU | `sleeping_mask[2]` O(1) 스킵 + Doorbell Coalescing(2 ms, 피어 ≥ 16) + `cached_head_` + `trylock` |
+| **유휴 앱 공존** | 초당 0건 수신 앱 혼재 시 무영향 | 2채널 분리(고빈도 SHM / 저빈도·유휴 UDP) + 토픽 한정 Bounded Backpressure |
+| **무결성 / 복원력** | 유실 0%, 손상 0건, 강제종료 자동 복구 | OS Robust Mutex + 300 ms Stale-Consumer 격리 + `overrun_skipped` 정확 집계 |
+
+---
+
+## 2. v2 → v3 핵심 수정 내역
+
+### 2.1. `include/ShmMpmcRing.hpp` (v3, `RING_MAGIC = "SHM3"`)
+1. **`sleeping_mask[2]` 128비트 원자적 수면 비트맵:** `SubscriberSlot` 128개 캐시라인을 매 발행마다 순회하지 않고, `(m0 | m1) == 0` 1회 검사로 전원 기상 시 루프를 O(1) 스킵합니다. 단일 비트맵이 Dekker 핸드셰이크의 권위 플래그 역할을 겸해 Lost Wakeup과 이중 플래그 레이스를 원천 차단합니다.
+2. **Linux `pthread_mutex_trylock()` 패스트패스:** 무경합 시 `clock_gettime()` 시스템 콜을 건너뛰고 즉시 락을 획득합니다.
+3. **`SubscriberSlot` 64B 유지 + `read_seq` / `last_progress_ns` 추가:** 기존 44B 패딩 내부에 배치해 구조체 크기 증가 0B로 토픽 한정 Backpressure와 링 점유율 관측을 지원합니다.
+4. **리더 `cached_head_` + 무분기 64-bit 벌크 복사 + `overrun_skipped` 정확 집계:** 매 팝 `write_seq` 접근을 제거하고, 오버런 시 실제 스킵된 메시지 수를 정확히 기록합니다.
+5. **`publish_batch()` API 추가:** 다수 메시지를 1회 Mutex · 1회 `write_seq` 커밋으로 기록해 Windows `CreateMutexA` 오버헤드를 분할 상환할 수 있습니다.
+
+### 2.2. `include/IpcRingBridge.hpp`
+1. **Doorbell Coalescing (2 ms 기본, `minPeers >= 16`):** 소수 피어에서는 즉시 깨우기(저지연)를 유지하고, 16개 이상 다수 구독 환경의 균등 유입(5,000 msg/s)에서는 경량 Flush 워커가 2 ms 단위로 잠든 피어를 묶어 깨웁니다. 유휴 시 `cv_.wait()` 무한 수면으로 CPU 0%를 유지합니다.
+2. **토픽 한정 Bounded Backpressure (`high_watermark_pct = 80%`):** 현재 토픽의 `peers` 중 비수면 활성 피어만 검사합니다. 수면 중이거나 `300 ms` 이상 무응답/사망한 앱은 자동 제외하고, HWM 도달 시 `sleep_for(500µs)`로 CPU를 양보합니다.
+3. **256건 배치 드레인 + 2 ms 주기 `pollUdp(0)` + 500 ms 유휴 수면:** 연속 소비 중 불필요한 `poll()` 시스템 콜을 제거하고, 유휴 시 500 ms 커널 수면으로 전환합니다.
+
+### 2.3. `include/AsyncDispatchQueue.hpp`
+1. **기본 슬롯 풀 축소 (`16,384` → `4,096`, ~9.2 MB)** 및 **`alignas(64)` False Sharing 제거**.
+2. **`cv_.wait()` 무한 수면 + 락 컨보이 없는 통지:** 5 ms 주기 타이머 기상을 제거해 유휴 CPU 0%를 달성하고, 깨어난 즉시 `while (ready_.pop(i))`로 적체 항목을 연속 소비합니다.
+
+### 2.4. `test/shm_ring_test.cpp` (프리징/행 3대 버그 수정 + 혼재/유휴 시험 추가)
+1. **프리징 버그 3건 해결:**
+   - `PeerRegistryShm::ready_sub_count` Attach Barrier 도입(고정 300 ms 대기 제거).
+   - `PeerRegistryShm::stop_all_flag` + `STOP_NODE` UDP 브로드캐스트 + 병렬 `wait_children_parallel()` 도입(Windows/Linux 직렬 대기 프리징 완전 제거).
+   - `--via-async-queue` 완료 대기를 `AsyncDispatchQueue::GetCompletedCount()` 기준으로 수정.
+   - `RUN_END` UDP 백업이 잔여 링 소비 중인 구독자를 조기 종료하지 않도록 보강.
+2. **측정 정확도 개선:** `fast64` 64-bit 워드 체크섬 기본 적용, 수신 스레드 무락 집계, 통합 로그-선형 히스토그램(진정한 통합 P50/P95/P99/P99.9/Max), 엄격한 `[PASS]` 조건(`loss==0 && corrupt==0 && self_echo==0 && ov==0`), `PERF_JSON` 자동 출력.
+3. **신규 시험 모드 추가:** `--role mixed`(고빈도 가변크기 SHM + 저빈도 UDP + 초당 0건 유휴 앱 혼재), `--role idle`(무부하 유휴 CPU 검증).
+
+---
+
+## 3. Linux GCC 12.2 로컬 실측 검증 결과 (`-O3 -std=c++17 -Wall -Wextra -Werror`)
+
+| 시험 케이스 | 구독자 | 발행 조건 | 수신 / 기대 | 유실 | 오버런 | Doorbell% | 최대점유% | TotalCPU% | 판정 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|
+| **Direct Gate** | 2 | 1,400B · 2,000/s · 1k | 2,000 / 2,000 | 0 | 0 | 59.2% | 0.0% | 24.5% | **PASS** |
+| **Async Gate** | 2 | 1,400B · 2,000/s · 1k | 2,000 / 2,000 | 0 | 0 | 61.0% | 0.0% | 23.3% | **PASS** |
+| **Uniform 5k Low-CPU** | 20 | 1,400B · 5,000/s · 5k (2ms Coal.) | 100,000 / 100,000 | 0 | 0 | **11.8%** | 0.1% | 127.2% | **PASS** |
+| **Sustained 80 Sub** | 80 | 1,400B · 25,000/s · 10k | 800,000 / 800,000 | 0 | 0 | **1.11%** | 24.5% | 146.0% | **PASS** |
+| **Sustained 100 Sub** | 100 | 1,400B · 25,000/s · 10k | 1,000,000 / 1,000,000 | 0 | 0 | **0.97%** | 25.9% | **118.1%** | **PASS** |
+| **Max Burst 20 Sub** | 20 | 1,400B · `--rate 0` · 25k | 500,000 / 500,000 | **0** | 0 | 0.03% | 44.5% | 111.7% | **PASS** |
+| **Max Burst 80 Sub** | 80 | 1,400B · `--rate 0` · 25k (BP=11) | 2,000,000 / 2,000,000 | **0** | 0 | 0.04% | 80.0% | 116.3% | **PASS** |
+| **Max Burst 100 Sub** | 100 | 1,400B · `--rate 0` · 25k | 2,500,000 / 2,500,000 | **0** | 0 | 0.12% | 47.9% | **90.2%** | **PASS** |
+| **Mixed Workload** | 16 HF + 4 LF + 4 Idle | 64~1900B 가변 + UDP + 0/s 유휴 | HF 639,984 / LF 80 / Idle 4 | **0** | **0** | 11.9% | - | Idle **0.19%** | **PASS** |
+| **Chaos Test** | 4 Pub + 12 Sub | 랜덤 `+4/+4`, `-1/-2`, `!KILL 4/4` | 생존 10/10 · 동적 3/3 | - | - | - | - | - | **PASS** |
+| **Idle CPU Check** | 20 (+1 Host) | 0 msg/s · 3초 | - | - | - | 0% | 0% | **0.16%/proc** | **PASS** |

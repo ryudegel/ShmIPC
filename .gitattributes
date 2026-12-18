@@ -4,7 +4,8 @@
 *.hpp          text eol=lf
 *.cpp          text eol=lf
 *.md           text eol=lf
+*.yml          text eol=lf
+*.yaml         text eol=lf
 CMakeLists.txt text eol=lf
 .gitignore     text eol=lf
 .gitattributes text eol=lf
-*.yml          text eol=lf

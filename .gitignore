@@ -2,6 +2,7 @@
 build/
 out/
 cmake-build-*/
+perf_logs/
 *.o
 *.obj
 *.a
@@ -17,7 +18,9 @@ shm_ring_test
 
 # Temporary test outputs
 shm_bench_tmp_*.txt
+shm_mixed_tmp_*.txt
 shm_chaos_tmp_*.txt
+shm_idle_tmp_*.txt
 
 # IDE / Editor
 .vs/

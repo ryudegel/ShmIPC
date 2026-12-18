@@ -11,6 +11,7 @@
   #include <ws2tcpip.h>
   #include <mswsock.h>
   #include <windows.h>
+  #include <intrin.h>
   #ifndef SIO_UDP_CONNRESET
     #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
   #endif
@@ -67,21 +68,34 @@ namespace bip = boost::interprocess;
 #endif
 
 // ============================================================================
-// 설정 상수 (80개 앱 + Host · 1.4KB · 25,000건/초 기준)
-// 16,384슬롯 * 2,112B ≈ 34.6 MB (초당 25,000건 기준 약 0.65초 버퍼)
+// 설정 상수 (80~100개 앱 + Host · 2KB 미만 가변/고빈도 · 저메모리 34.6 MB 고정)
+// 16,384슬롯 * 2,112B ≈ 34.6 MB (25,000건/초 기준 약 0.65초 버퍼)
 // ============================================================================
 constexpr uint32_t RING_SLOT_COUNT    = 16384; // 반드시 2의 거듭제곱
 constexpr uint32_t RING_SLOT_MASK     = RING_SLOT_COUNT - 1;
 constexpr uint32_t MAX_INLINE_PAYLOAD = 2048;  // 인라인 IPC 패킷의 링 수용 한도 (8의 배수)
-constexpr uint32_t MAX_SUBSCRIBERS    = 128;   // Host + 최대 80개 앱 + 여유 슬롯
-constexpr uint32_t RING_MAGIC         = 0x53484D32u; // "SHM2"
-constexpr uint32_t RING_VERSION       = 2u;
+constexpr uint32_t MAX_SUBSCRIBERS    = 128;   // Host + 최대 100개 앱 + 여유 슬롯 (<= 128)
+constexpr uint32_t RING_MAGIC         = 0x53484D33u; // "SHM3" (v3 레이아웃 버전 격리)
+constexpr uint32_t RING_VERSION       = 3u;
 constexpr uint8_t  DOORBELL_BYTE      = 0xDBu;
 
 static_assert((RING_SLOT_COUNT & (RING_SLOT_COUNT - 1)) == 0, "RING_SLOT_COUNT must be power of 2");
 static_assert((MAX_INLINE_PAYLOAD % 8) == 0, "MAX_INLINE_PAYLOAD must be multiple of 8");
+static_assert(MAX_SUBSCRIBERS <= 128, "sleeping_mask[2] supports up to 128 subscribers");
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "64-bit atomic must be lock-free");
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "32-bit atomic must be lock-free");
+
+inline void cpu_relax() noexcept {
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    _mm_pause();
+#elif defined(__i386__) || defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 inline uint64_t hash_topic(std::string_view name) noexcept {
     uint64_t h = 14695981039346656037ULL;
@@ -122,9 +136,8 @@ inline bool is_pid_alive(uint32_t pid) noexcept {
 }
 
 // Windows 좀비 포트 송신 후 발생하는 WSAECONNRESET(10054) 차단 및 수신 타임아웃 설정
-// (Boost.Asio 사용 시 sock.native_handle()을 그대로 전달 가능)
 inline void configure_udp_socket_for_doorbell(ShmNativeSocket sock,
-                                              uint32_t recv_timeout_ms = 50) noexcept {
+                                              uint32_t recv_timeout_ms = 500) noexcept {
     if (sock == SHM_INVALID_NATIVE_SOCKET) return;
 #ifdef _WIN32
     BOOL new_behavior = FALSE;
@@ -182,7 +195,7 @@ public:
     }
 
     bool init(int domain_id, bool /*is_owner*/) {
-        return init_named("shm_mpmc_v2_ring_mtx_d" + std::to_string(domain_id));
+        return init_named("shm_mpmc_v3_ring_mtx_d" + std::to_string(domain_id));
     }
 
     void close() noexcept {
@@ -225,19 +238,30 @@ public:
 
     RobustLockResult lock(uint32_t timeout_ms = 2000) noexcept {
         if (!mtx_) return RobustLockResult::FAILED;
+
+        // Fast-path: 무경합 시 clock_gettime() 및 timedlock 오버헤드 완전 제거
+        int rc = ::pthread_mutex_trylock(mtx_);
+        if (rc == 0) return RobustLockResult::ACQUIRED;
+        if (rc == EOWNERDEAD) {
+            if (::pthread_mutex_consistent(mtx_) == 0) return RobustLockResult::RECOVERED;
+            ::pthread_mutex_unlock(mtx_);
+            return RobustLockResult::FAILED;
+        }
+        if (rc != EBUSY) return RobustLockResult::FAILED;
+
         struct timespec ts{};
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
         ::clock_gettime(CLOCK_MONOTONIC, &ts);
         ts.tv_sec  += static_cast<time_t>(timeout_ms / 1000);
         ts.tv_nsec += static_cast<long>((timeout_ms % 1000) * 1000000L);
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
-        const int rc = ::pthread_mutex_clocklock(mtx_, CLOCK_MONOTONIC, &ts);
+        rc = ::pthread_mutex_clocklock(mtx_, CLOCK_MONOTONIC, &ts);
 #else
         ::clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec  += static_cast<time_t>(timeout_ms / 1000);
         ts.tv_nsec += static_cast<long>((timeout_ms % 1000) * 1000000L);
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
-        const int rc = ::pthread_mutex_timedlock(mtx_, &ts);
+        rc = ::pthread_mutex_timedlock(mtx_, &ts);
 #endif
         if (rc == 0) return RobustLockResult::ACQUIRED;
         if (rc == EOWNERDEAD) {
@@ -266,14 +290,17 @@ private:
 // 공유 메모리 레이아웃 (포인터리스 · 64B 캐시라인 정렬 · C++17 Atomic Seqlock)
 // ============================================================================
 struct alignas(64) SubscriberSlot {
-    std::atomic<uint32_t> active;      // 0: 빈 슬롯, 1: 활성
-    std::atomic<uint32_t> pid;         // 좀비 회수용 OS PID
-    std::atomic<uint32_t> udp_port;    // 로컬 노드 UDP 포트
-    std::atomic<uint32_t> is_sleeping; // 0: 깨어있음, 1: recvfrom 대기 중
-    std::atomic<uint32_t> generation;  // 슬롯 재사용(ABA) 방어 카운터
-    uint8_t pad[44];
+    std::atomic<uint32_t> active;           // 0: 빈 슬롯, 1: 활성
+    std::atomic<uint32_t> pid;              // 좀비 회수용 OS PID
+    std::atomic<uint32_t> udp_port;         // 로컬 노드 UDP 포트
+    std::atomic<uint32_t> is_sleeping;      // 진단 미러 (권위 플래그는 sleeping_mask)
+    std::atomic<uint32_t> generation;       // 슬롯 재사용(ABA) 방어 카운터
+    uint32_t              reserved0;
+    std::atomic<uint64_t> read_seq;         // 토픽 한정 Backpressure 및 점유율 관측 커서
+    std::atomic<uint64_t> last_progress_ns; // 행(Hang) 앱 격리용 최근 진행 시각
+    uint8_t               pad[24];
 };
-static_assert(sizeof(SubscriberSlot) == 64, "SubscriberSlot must be 64B");
+static_assert(sizeof(SubscriberSlot) == 64, "SubscriberSlot must remain 64B");
 
 struct alignas(64) RingSlot {
     std::atomic<uint64_t> seq_tag;     // Seqlock: 쓰기 중(2*seq-1), 커밋 완료(2*seq)
@@ -305,6 +332,10 @@ struct MpmcRingRegion {
     alignas(64) std::atomic<uint64_t> write_seq;
     uint8_t pad_seq[56];
 
+    // 128개 구독자 수면 상태 요약 비트맵 (단일 캐시라인 -> 전원 기상 시 O(1) 스킵)
+    alignas(64) std::atomic<uint64_t> sleeping_mask[2];
+    uint8_t pad_mask[48];
+
     alignas(64) SubscriberSlot subs[MAX_SUBSCRIBERS];
     alignas(64) RingSlot       slots[RING_SLOT_COUNT];
 };
@@ -319,7 +350,7 @@ public:
     bool map(int domain_id, bool create_mode) {
         close();
         const size_t total_size = sizeof(MpmcRingRegion);
-        const std::string shm_name = "shm_mpmc_v2_ring_d" + std::to_string(domain_id);
+        const std::string shm_name = "shm_mpmc_v3_ring_d" + std::to_string(domain_id);
 
 #if defined(SHM_IPC_HAS_BOOST_INTERPROCESS)
         try {
@@ -404,7 +435,7 @@ public:
 
     static void unlink_posix_if_needed(int domain_id) noexcept {
 #ifndef _WIN32
-        const std::string shm_name = "shm_mpmc_v2_ring_d" + std::to_string(domain_id);
+        const std::string shm_name = "shm_mpmc_v3_ring_d" + std::to_string(domain_id);
   #if defined(SHM_IPC_HAS_BOOST_INTERPROCESS)
         bip::shared_memory_object::remove(shm_name.c_str());
   #else
@@ -472,6 +503,14 @@ struct SubSlotRef {
     uint32_t gen = 0;
 };
 
+struct BackpressureConfig {
+    bool     enabled            = true;
+    uint32_t high_watermark_pct = 80;   // 링 80% 도달 시에만 느린 활성 구독자 대기
+    uint32_t max_wait_us        = 5000; // 발행자 최대 대기 상한 (5ms)
+    uint32_t stale_grace_ms     = 300;  // 300ms 이상 무응답/사망 앱은 자동 격리
+    uint32_t backoff_sleep_us   = 500;  // Busy-spin 금지: OS 수면 양보로 저CPU 유지
+};
+
 class ShmMpmcRingBus {
 public:
     ~ShmMpmcRingBus() { detach(); }
@@ -495,12 +534,16 @@ public:
             r->slot_mask  = RING_SLOT_MASK;
             r->write_seq.store(0, std::memory_order_relaxed);
             r->host_epoch.store(0, std::memory_order_relaxed);
+            r->sleeping_mask[0].store(0, std::memory_order_relaxed);
+            r->sleeping_mask[1].store(0, std::memory_order_relaxed);
             for (auto& sub : r->subs) {
                 sub.active.store(0, std::memory_order_relaxed);
                 sub.pid.store(0, std::memory_order_relaxed);
                 sub.udp_port.store(0, std::memory_order_relaxed);
                 sub.is_sleeping.store(0, std::memory_order_relaxed);
                 sub.generation.store(0, std::memory_order_relaxed);
+                sub.read_seq.store(0, std::memory_order_relaxed);
+                sub.last_progress_ns.store(0, std::memory_order_relaxed);
             }
             for (auto& slot : r->slots) {
                 slot.seq_tag.store(0, std::memory_order_relaxed);
@@ -553,6 +596,10 @@ public:
     void detach() noexcept {
         auto* r = shm_.region();
         if (r && my_slot_idx_ >= 0) {
+            const uint32_t w = static_cast<uint32_t>(my_slot_idx_) >> 6;
+            const uint64_t b = 1ULL << (static_cast<uint32_t>(my_slot_idx_) & 63u);
+            r->sleeping_mask[w].fetch_and(~b, std::memory_order_release);
+
             SubscriberSlot& s = r->subs[my_slot_idx_];
             s.generation.fetch_add(1, std::memory_order_relaxed);
             s.is_sleeping.store(0, std::memory_order_relaxed);
@@ -566,8 +613,15 @@ public:
     }
 
     bool is_attached() const noexcept { return shm_.region() != nullptr && my_slot_idx_ >= 0; }
+    int32_t my_slot_index() const noexcept { return my_slot_idx_; }
 
-    // 기존 매핑과 읽기 위치를 유지하고 Host 재기동 시 피어 목록 갱신만 트리거
+    uint64_t current_write_seq() const noexcept {
+        auto* r = shm_.region();
+        return r ? r->write_seq.load(std::memory_order_acquire) : 0;
+    }
+
+    uint64_t last_overrun_skipped() const noexcept { return last_overrun_skipped_; }
+
     bool consume_epoch_change() noexcept {
         if (!is_attached()) return false;
         const auto epoch = shm_.region()->host_epoch.load(std::memory_order_acquire);
@@ -576,7 +630,74 @@ public:
         return true;
     }
 
-    // Multi-Producer O(1) 단일 기록 (Robust Mutex 보호 + C++17 Atomic Word Store)
+    // 128비트 수면 요약 비트맵 O(1) 조회 (전원 깨어있으면 100피어 루프 통째로 생략)
+    bool has_any_sleeper() const noexcept {
+        auto* r = shm_.region();
+        if (!r) return false;
+        const uint64_t m0 = r->sleeping_mask[0].load(std::memory_order_seq_cst);
+        const uint64_t m1 = r->sleeping_mask[1].load(std::memory_order_seq_cst);
+        return (m0 | m1) != 0;
+    }
+
+    // 특정 구독자 슬롯의 수면 여부만 비파괴 조회 (Coalescing 지연 등록용)
+    bool is_slot_sleeping(const SubSlotRef& ref, uint16_t expected_port, bool& out_valid) const noexcept {
+        out_valid = false;
+        auto* r = shm_.region();
+        if (!r || ref.idx < 0 || ref.idx >= static_cast<int32_t>(MAX_SUBSCRIBERS)) return false;
+        const SubscriberSlot& sub = r->subs[ref.idx];
+        if (sub.active.load(std::memory_order_acquire) != 1 ||
+            sub.generation.load(std::memory_order_relaxed) != ref.gen ||
+            sub.udp_port.load(std::memory_order_relaxed) != expected_port) {
+            return false;
+        }
+        out_valid = true;
+        const uint32_t w = static_cast<uint32_t>(ref.idx) >> 6;
+        const uint64_t b = 1ULL << (static_cast<uint32_t>(ref.idx) & 63u);
+        return (r->sleeping_mask[w].load(std::memory_order_seq_cst) & b) != 0;
+    }
+
+    // 특정 슬롯의 읽기 커서 조회 (토픽 한정 Backpressure 및 점유율 측정용)
+    // 반환값: true = 정상 활성 비수면 구독자로 Backpressure 대상, false = 수면/죽음/행 앱(제외)
+    bool get_active_awake_read_seq(const SubSlotRef& ref,
+                                   uint16_t expected_port,
+                                   uint64_t head,
+                                   uint64_t now_ns,
+                                   uint64_t stale_grace_ns,
+                                   uint64_t& out_read_seq) const noexcept {
+        auto* r = shm_.region();
+        if (!r || ref.idx < 0 || ref.idx >= static_cast<int32_t>(MAX_SUBSCRIBERS)) return false;
+        if (ref.idx == my_slot_idx_) return false;
+
+        const SubscriberSlot& sub = r->subs[ref.idx];
+        if (sub.active.load(std::memory_order_acquire) != 1 ||
+            sub.generation.load(std::memory_order_relaxed) != ref.gen ||
+            sub.udp_port.load(std::memory_order_relaxed) != expected_port) {
+            return false;
+        }
+
+        // 정상 수면(EMPTY) 중인 구독자는 밀린 데이터가 없으므로 Backpressure 제외
+        const uint32_t w = static_cast<uint32_t>(ref.idx) >> 6;
+        const uint64_t b = 1ULL << (static_cast<uint32_t>(ref.idx) & 63u);
+        if ((r->sleeping_mask[w].load(std::memory_order_acquire) & b) != 0) {
+            return false;
+        }
+
+        const uint64_t rseq = sub.read_seq.load(std::memory_order_acquire);
+        if (rseq >= head) {
+            out_read_seq = head;
+            return true;
+        }
+
+        // Stale-Consumer Grace: 300ms 이상 진행이 없거나 PID가 사망한 앱은 격리
+        const uint64_t last = sub.last_progress_ns.load(std::memory_order_relaxed);
+        if (last > 0 && now_ns > last && (now_ns - last) > stale_grace_ns) {
+            return false;
+        }
+        out_read_seq = rseq;
+        return true;
+    }
+
+    // Multi-Producer O(1) 단일 기록 (무분기 64-bit 벌크 복사 + Robust Mutex)
     bool publish(uint64_t topic_hash,
                  uint32_t sender_pid,
                  uint32_t sender_port,
@@ -591,33 +712,48 @@ public:
         if (lr != RobustLockResult::ACQUIRED && lr != RobustLockResult::RECOVERED) return false;
 
         const uint64_t next_seq = r->write_seq.load(std::memory_order_relaxed) + 1;
-        const uint64_t odd_tag  = (next_seq << 1) - 1;
-        const uint64_t even_tag = (next_seq << 1);
+        write_slot_unlocked(r, next_seq, topic_hash, sender_pid, sender_port, data, len, flags);
 
-        RingSlot& slot = r->slots[next_seq & RING_SLOT_MASK];
-        slot.seq_tag.store(odd_tag, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
-
-        slot.topic_hash.store(topic_hash, std::memory_order_relaxed);
-        slot.sender_pid.store(sender_pid, std::memory_order_relaxed);
-        slot.sender_port.store(sender_port, std::memory_order_relaxed);
-        slot.payload_len.store(static_cast<uint32_t>(len), std::memory_order_relaxed);
-        slot.flags.store(flags, std::memory_order_relaxed);
-
-        const auto* src = static_cast<const uint8_t*>(data);
-        for (size_t off = 0; off < len; off += 8) {
-            uint64_t word = 0;
-            const size_t chunk = (len - off < 8) ? (len - off) : 8;
-            std::memcpy(&word, src + off, chunk);
-            slot.words[off / 8].store(word, std::memory_order_relaxed);
-        }
-
-        slot.seq_tag.store(even_tag, std::memory_order_release);
         // Dekker 핸드셰이크용 전역 write_seq 최종 커밋
         r->write_seq.store(next_seq, std::memory_order_seq_cst);
-
         writer_mtx_.unlock();
         return true;
+    }
+
+    // 배치 발행 API (1회 Mutex + 1회 write_seq 커밋 -> Windows CreateMutexA 비용 분할 상환)
+    struct BatchItem {
+        uint64_t    topic_hash;
+        const void* data;
+        size_t      len;
+        uint32_t    flags;
+    };
+
+    size_t publish_batch(uint32_t sender_pid,
+                         uint32_t sender_port,
+                         const BatchItem* items,
+                         size_t count,
+                         uint32_t lock_timeout_ms = 2000) noexcept {
+        auto* r = shm_.region();
+        if (!is_attached() || !items || count == 0) return 0;
+
+        const auto lr = writer_mtx_.lock(lock_timeout_ms);
+        if (lr != RobustLockResult::ACQUIRED && lr != RobustLockResult::RECOVERED) return 0;
+
+        uint64_t seq = r->write_seq.load(std::memory_order_relaxed);
+        size_t written = 0;
+        for (size_t k = 0; k < count; ++k) {
+            const auto& it = items[k];
+            if (!it.data || it.len == 0 || it.len > MAX_INLINE_PAYLOAD) continue;
+            ++seq;
+            write_slot_unlocked(r, seq, it.topic_hash, sender_pid, sender_port,
+                                it.data, it.len, it.flags);
+            ++written;
+        }
+        if (written > 0) {
+            r->write_seq.store(seq, std::memory_order_seq_cst);
+        }
+        writer_mtx_.unlock();
+        return written;
     }
 
     SubSlotRef find_sub_by_port(uint16_t udp_port) const noexcept {
@@ -635,8 +771,7 @@ public:
         return ref;
     }
 
-    // 토픽 구독자 목록의 특정 피어만 타겟팅하여 잠든 경우에만 1B Doorbell 발송
-    // 반환값: true = 슬롯 유효(깨어있어 스킵했거나 Doorbell 전송 완료), false = 재탐색 필요
+    // 토픽 구독자 목록의 특정 피어만 타겟팅하여 sleeping_mask 비트 원자 회수 후 1B Doorbell 발송
     template <class Notify>
     bool ring_doorbell_if_sleeping(const SubSlotRef& ref,
                                    uint16_t expected_port,
@@ -653,8 +788,12 @@ public:
             return false;
         }
 
-        if (sub.is_sleeping.load(std::memory_order_seq_cst) == 1) {
-            if (sub.is_sleeping.exchange(0, std::memory_order_acq_rel) == 1) {
+        const uint32_t w = static_cast<uint32_t>(ref.idx) >> 6;
+        const uint64_t b = 1ULL << (static_cast<uint32_t>(ref.idx) & 63u);
+        if ((r->sleeping_mask[w].load(std::memory_order_seq_cst) & b) != 0) {
+            const uint64_t prev = r->sleeping_mask[w].fetch_and(~b, std::memory_order_acq_rel);
+            if ((prev & b) != 0) {
+                sub.is_sleeping.store(0, std::memory_order_relaxed);
                 notify(expected_port);
                 if (out_sent) *out_sent = true;
             }
@@ -662,7 +801,16 @@ public:
         return true;
     }
 
-    // Lock-Free Seqlock 소비 (write_seq 선검사 + relaxed 헤더 로드 + C++17 atomic word 로드)
+    // 배치 소비 말미 1회만 공유 메모리 읽기 커서 갱신 (캐시라인 경합 최소화)
+    void publish_read_cursor() noexcept {
+        auto* r = shm_.region();
+        if (!r || my_slot_idx_ < 0) return;
+        SubscriberSlot& me = r->subs[my_slot_idx_];
+        me.read_seq.store((local_next_seq_ > 0) ? (local_next_seq_ - 1) : 0, std::memory_order_release);
+        me.last_progress_ns.store(steady_now_ns(), std::memory_order_relaxed);
+    }
+
+    // Lock-Free Seqlock 소비 (cached_head_ + 무분기 64-bit 벌크 복사 + 정확한 스킵 건수 기록)
     template <typename TopicFilterFn>
     PopStatus try_pop_filtered(TopicFilterFn&& topic_filter,
                                uint32_t my_pid,
@@ -673,11 +821,16 @@ public:
         auto* r = shm_.region();
         if (!r || !out_buf) return PopStatus::EMPTY;
 
-        // 전역 커밋 전에 중단된 발행은 읽지 않으며, 다중 랩 오버런도 즉시 감지
-        const uint64_t head = r->write_seq.load(std::memory_order_acquire);
-        if (local_next_seq_ > head) return PopStatus::EMPTY;
-        if (head - local_next_seq_ >= RING_SLOT_COUNT) {
-            local_next_seq_ = head + 1;
+        // cached_head_로 매 팝마다 전역 write_seq 캐시라인 접근 제거
+        if (local_next_seq_ > cached_head_) {
+            cached_head_ = r->write_seq.load(std::memory_order_acquire);
+            if (local_next_seq_ > cached_head_) return PopStatus::EMPTY;
+        }
+        if (cached_head_ - local_next_seq_ >= RING_SLOT_COUNT) {
+            const uint64_t new_seq = cached_head_ + 1;
+            last_overrun_skipped_  = new_seq - local_next_seq_;
+            local_next_seq_        = new_seq;
+            publish_read_cursor();
             return PopStatus::OVERRUN_LAPPED;
         }
 
@@ -688,13 +841,16 @@ public:
         for (int spin = 0; spin < 64; ++spin) {
             const uint64_t s1 = slot.seq_tag.load(std::memory_order_acquire);
             if (s1 < expected_odd) return PopStatus::EMPTY;
-            if (s1 == expected_odd) { std::this_thread::yield(); continue; }
+            if (s1 == expected_odd) { cpu_relax(); continue; }
             if (s1 > expected_even) {
-                local_next_seq_ = r->write_seq.load(std::memory_order_acquire) + 1;
+                cached_head_           = r->write_seq.load(std::memory_order_acquire);
+                const uint64_t new_seq = cached_head_ + 1;
+                last_overrun_skipped_  = (new_seq > local_next_seq_) ? (new_seq - local_next_seq_) : 1;
+                local_next_seq_        = new_seq;
+                publish_read_cursor();
                 return PopStatus::OVERRUN_LAPPED;
             }
 
-            // 암묵적 seq_cst 대신 relaxed 명시
             const uint64_t thash = slot.topic_hash.load(std::memory_order_relaxed);
             const uint32_t spid  = slot.sender_pid.load(std::memory_order_relaxed);
             const uint32_t sport = slot.sender_port.load(std::memory_order_relaxed);
@@ -704,7 +860,11 @@ public:
             if (is_self_echo || !topic_filter(thash)) {
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (slot.seq_tag.load(std::memory_order_relaxed) != s1) {
-                    local_next_seq_ = r->write_seq.load(std::memory_order_acquire) + 1;
+                    cached_head_           = r->write_seq.load(std::memory_order_acquire);
+                    const uint64_t new_seq = cached_head_ + 1;
+                    last_overrun_skipped_  = (new_seq > local_next_seq_) ? (new_seq - local_next_seq_) : 1;
+                    local_next_seq_        = new_seq;
+                    publish_read_cursor();
                     return PopStatus::OVERRUN_LAPPED;
                 }
                 ++local_next_seq_;
@@ -712,15 +872,24 @@ public:
             }
 
             const size_t safe_len = (plen <= MAX_INLINE_PAYLOAD && plen <= out_cap) ? plen : 0;
-            for (size_t off = 0; off < safe_len; off += 8) {
-                const uint64_t word = slot.words[off / 8].load(std::memory_order_relaxed);
-                const size_t chunk = (safe_len - off < 8) ? (safe_len - off) : 8;
-                std::memcpy(out_buf + off, &word, chunk);
+            const size_t full_words = safe_len >> 3;
+            for (size_t w = 0; w < full_words; ++w) {
+                const uint64_t word = slot.words[w].load(std::memory_order_relaxed);
+                std::memcpy(out_buf + (w << 3), &word, 8);
+            }
+            const size_t tail = safe_len & 7u;
+            if (tail > 0) {
+                const uint64_t word = slot.words[full_words].load(std::memory_order_relaxed);
+                std::memcpy(out_buf + (full_words << 3), &word, tail);
             }
 
             std::atomic_thread_fence(std::memory_order_acquire);
             if (slot.seq_tag.load(std::memory_order_relaxed) != s1) {
-                local_next_seq_ = r->write_seq.load(std::memory_order_acquire) + 1;
+                cached_head_           = r->write_seq.load(std::memory_order_acquire);
+                const uint64_t new_seq = cached_head_ + 1;
+                last_overrun_skipped_  = (new_seq > local_next_seq_) ? (new_seq - local_next_seq_) : 1;
+                local_next_seq_        = new_seq;
+                publish_read_cursor();
                 return PopStatus::OVERRUN_LAPPED;
             }
 
@@ -731,15 +900,22 @@ public:
         return PopStatus::EMPTY;
     }
 
-    // Dekker seq_cst 핸드셰이크: 링이 완전히 비어 있을 때만 호출
+    // Dekker seq_cst 핸드셰이크 (sleeping_mask 비트가 단일 권위 플래그 -> Lost Wakeup 0%)
     bool try_enter_sleep() noexcept {
         auto* r = shm_.region();
         if (!r || my_slot_idx_ < 0) return true;
 
-        SubscriberSlot& me = r->subs[my_slot_idx_];
-        me.is_sleeping.store(1, std::memory_order_seq_cst);
-        if (r->write_seq.load(std::memory_order_seq_cst) >= local_next_seq_) {
-            me.is_sleeping.store(0, std::memory_order_relaxed);
+        publish_read_cursor();
+
+        const uint32_t w = static_cast<uint32_t>(my_slot_idx_) >> 6;
+        const uint64_t b = 1ULL << (static_cast<uint32_t>(my_slot_idx_) & 63u);
+
+        r->sleeping_mask[w].fetch_or(b, std::memory_order_seq_cst);
+        r->subs[my_slot_idx_].is_sleeping.store(1, std::memory_order_relaxed);
+
+        cached_head_ = r->write_seq.load(std::memory_order_seq_cst);
+        if (cached_head_ >= local_next_seq_) {
+            leave_sleep();
             return false;
         }
         return true;
@@ -747,12 +923,53 @@ public:
 
     void leave_sleep() noexcept {
         auto* r = shm_.region();
-        if (r && my_slot_idx_ >= 0) {
-            r->subs[my_slot_idx_].is_sleeping.store(0, std::memory_order_relaxed);
-        }
+        if (!r || my_slot_idx_ < 0) return;
+        const uint32_t w = static_cast<uint32_t>(my_slot_idx_) >> 6;
+        const uint64_t b = 1ULL << (static_cast<uint32_t>(my_slot_idx_) & 63u);
+        r->sleeping_mask[w].fetch_and(~b, std::memory_order_release);
+        r->subs[my_slot_idx_].is_sleeping.store(0, std::memory_order_relaxed);
+        r->subs[my_slot_idx_].last_progress_ns.store(steady_now_ns(), std::memory_order_relaxed);
     }
 
 private:
+    static void write_slot_unlocked(MpmcRingRegion* r,
+                                    uint64_t next_seq,
+                                    uint64_t topic_hash,
+                                    uint32_t sender_pid,
+                                    uint32_t sender_port,
+                                    const void* data,
+                                    size_t len,
+                                    uint32_t flags) noexcept {
+        const uint64_t odd_tag  = (next_seq << 1) - 1;
+        const uint64_t even_tag = (next_seq << 1);
+
+        RingSlot& slot = r->slots[next_seq & RING_SLOT_MASK];
+        slot.seq_tag.store(odd_tag, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+
+        slot.topic_hash.store(topic_hash, std::memory_order_relaxed);
+        slot.sender_pid.store(sender_pid, std::memory_order_relaxed);
+        slot.sender_port.store(sender_port, std::memory_order_relaxed);
+        slot.payload_len.store(static_cast<uint32_t>(len), std::memory_order_relaxed);
+        slot.flags.store(flags, std::memory_order_relaxed);
+
+        const auto* src = static_cast<const uint8_t*>(data);
+        const size_t full_words = len >> 3;
+        for (size_t w = 0; w < full_words; ++w) {
+            uint64_t word = 0;
+            std::memcpy(&word, src + (w << 3), 8);
+            slot.words[w].store(word, std::memory_order_relaxed);
+        }
+        const size_t tail = len & 7u;
+        if (tail > 0) {
+            uint64_t word = 0;
+            std::memcpy(&word, src + (full_words << 3), tail);
+            slot.words[full_words].store(word, std::memory_order_relaxed);
+        }
+
+        slot.seq_tag.store(even_tag, std::memory_order_release);
+    }
+
     static bool valid(const MpmcRingRegion* r) noexcept {
         return r &&
                r->magic.load(std::memory_order_acquire) == RING_MAGIC &&
@@ -779,7 +996,9 @@ private:
                 continue;
             }
             if (state != 0) {
-                // 죽은 좀비 슬롯 회수 준비
+                const uint32_t w = i >> 6;
+                const uint64_t b = 1ULL << (i & 63u);
+                r->sleeping_mask[w].fetch_and(~b, std::memory_order_release);
                 sub.generation.fetch_add(1, std::memory_order_relaxed);
                 sub.is_sleeping.store(0, std::memory_order_relaxed);
                 sub.udp_port.store(0, std::memory_order_relaxed);
@@ -789,24 +1008,34 @@ private:
             if (candidate < 0) candidate = static_cast<int32_t>(i);
         }
         if (candidate >= 0) {
+            const uint32_t w = static_cast<uint32_t>(candidate) >> 6;
+            const uint64_t b = 1ULL << (static_cast<uint32_t>(candidate) & 63u);
+            r->sleeping_mask[w].fetch_and(~b, std::memory_order_release);
+
             auto& sub = r->subs[candidate];
+            const uint64_t cur_head = r->write_seq.load(std::memory_order_acquire);
             sub.generation.fetch_add(1, std::memory_order_relaxed);
             sub.pid.store(current_pid(), std::memory_order_relaxed);
             sub.udp_port.store(port, std::memory_order_relaxed);
             sub.is_sleeping.store(0, std::memory_order_relaxed);
+            sub.read_seq.store(cur_head, std::memory_order_relaxed);
+            sub.last_progress_ns.store(steady_now_ns(), std::memory_order_relaxed);
             my_slot_idx_    = candidate;
-            local_next_seq_ = r->write_seq.load(std::memory_order_acquire) + 1;
+            cached_head_    = cur_head;
+            local_next_seq_ = cur_head + 1;
             sub.active.store(1, std::memory_order_release);
         }
         writer_mtx_.unlock();
         return candidate >= 0;
     }
 
-    ShmMapping shm_;
+    ShmMapping     shm_;
     ShmRobustMutex writer_mtx_;
-    int32_t         my_slot_idx_    = -1;
-    uint64_t        attached_epoch_ = 0;
-    uint64_t        local_next_seq_ = 1;
+    int32_t        my_slot_idx_          = -1;
+    uint64_t       attached_epoch_       = 0;
+    uint64_t       cached_head_          = 0;
+    uint64_t       local_next_seq_       = 1;
+    uint64_t       last_overrun_skipped_ = 0;
 };
 
 } // namespace shm_ipc

@@ -106,13 +106,14 @@ private:
 } // namespace shm_ipc
 
 // 외부 수신 콜백과 로컬 SHM 저장/IPC 팬아웃을 분리하는 Lock-Free 비동기 디스패치 큐.
-// 소유자는 생산자 콜백을 먼저 해제하고 진행 중인 콜백이 완료된 뒤 Stop()을 호출해야 한다.
-// 주입된 save/send 핸들러가 참조하는 객체는 Stop() 반환 시까지 유효해야 한다.
+// - 기본 4,096 슬롯 (~9.2 MB)으로 메모리 절감 (최대 65,534 지정 가능)
+// - 유휴 시 cv_.wait() 무한 수면 + 기본 스핀 0us -> 유휴 CPU 0.0%
+// - False Sharing 방지용 64B 캐시라인 분리 + 락 컨보이 없는 Lost-Wakeup 방지 통지
 class AsyncDispatchQueue final {
 public:
     static constexpr std::size_t kMaxInlineTopicBytes = 128;
     static constexpr std::size_t kMaxInlineDataBytes  = 2048;
-    static constexpr std::size_t kMaxQueueCapacity    = 65534; // boost::lockfree 16-bit 인덱스 상한
+    static constexpr std::size_t kMaxQueueCapacity    = 65534;
 
     struct Sample {
         char        topic_inline[kMaxInlineTopicBytes]{};
@@ -136,11 +137,9 @@ public:
 
     using Handler = std::function<bool(const Sample&)>;
 
-    // maxExtraBytes: 동시 대기 중인 2KB 초과 대용량 버퍼의 총량 상한 (OOM 방어)
-    // save: 기존 SHM 저장 완료 시 true. send: 기존 PK/본문 송신 완료 시 true.
     AsyncDispatchQueue(Handler save,
                        Handler send,
-                       std::size_t count = 16384,
+                       std::size_t count = 4096,
                        std::size_t maxExtraBytes = (std::numeric_limits<std::size_t>::max)())
         : save_(std::move(save)),
           send_(std::move(send)),
@@ -161,9 +160,9 @@ public:
 
     // 다중 생산자 스레드 안전 인큐 (2KB 미만 페이로드 및 128B 미만 토픽명 기준 힙 할당 0회)
     bool Enqueue(std::string_view topic,
-                           const void* bytes,
-                           std::size_t len,
-                           bool critical = false) noexcept {
+                 const void* bytes,
+                 std::size_t len,
+                 bool critical = false) noexcept {
         if ((!bytes && len) || topic.empty() || stopped_.load(std::memory_order_acquire)) {
             return false;
         }
@@ -217,10 +216,12 @@ public:
             return false;
         }
 
-        // 고부하(waiting_ == false) 시 mutex 0회, 유휴 전환 시 Lost Wakeup 차단
+        // 고부하(waiting_ == false) 시 mutex 0회, 유휴 시 락 컨보이 없이 Lost Wakeup 차단
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (waiting_.load(std::memory_order_relaxed)) {
-            std::lock_guard<std::mutex> lock(waitMutex_);
+            {
+                std::lock_guard<std::mutex> lock(waitMutex_);
+            }
             cv_.notify_one();
         }
         return true;
@@ -231,12 +232,17 @@ public:
         stopped_.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(waitMutex_);
-            cv_.notify_all();
         }
+        cv_.notify_all();
         if (worker_.joinable()) worker_.join();
     }
 
     std::uint64_t GetProcessedCount()    const noexcept { return processed_.load(std::memory_order_relaxed); }
+    std::uint64_t GetCompletedCount()    const noexcept {
+        return processed_.load(std::memory_order_relaxed) +
+               saveErrors_.load(std::memory_order_relaxed) +
+               sendErrors_.load(std::memory_order_relaxed);
+    }
     std::uint64_t GetQueueDropCount()    const noexcept { return full_.load(std::memory_order_relaxed); }
     std::uint64_t GetResourceDropCount() const noexcept { return resourceDrops_.load(std::memory_order_relaxed); }
     std::uint64_t GetSaveFailureCount()  const noexcept { return saveErrors_.load(std::memory_order_relaxed); }
@@ -263,8 +269,11 @@ private:
 
     void run() {
         for (;;) {
+            // 큐에 적체된 모든 항목을 수면 없이 연속 배치 소비
             std::size_t i = 0;
-            if (ready_.pop(i)) {
+            bool drained = false;
+            while (ready_.pop(i)) {
+                drained = true;
                 const auto& s = pool_[i];
                 if (!invoke(save_, s)) {
                     saveErrors_.fetch_add(1, std::memory_order_relaxed);
@@ -274,25 +283,27 @@ private:
                     processed_.fetch_add(1, std::memory_order_relaxed);
                 }
                 recycle(i, s.large ? s.length : 0);
-                continue;
             }
+            if (drained) continue;
+
             if (stopped_.load(std::memory_order_acquire)) {
                 if (ready_.empty()) break;
                 continue;
             }
 
+            // 유휴 시 주기 타임아웃 없는 무한 커널 수면 (유휴 CPU 0.0%)
             std::unique_lock<std::mutex> lock(waitMutex_);
             waiting_.store(true, std::memory_order_seq_cst);
-            cv_.wait_for(lock, std::chrono::milliseconds(5), [this] {
+            cv_.wait(lock, [this] {
                 return stopped_.load(std::memory_order_acquire) || !ready_.empty();
             });
             waiting_.store(false, std::memory_order_relaxed);
         }
     }
 
-    Handler           save_;
-    Handler           send_;
-    const std::size_t limit_;
+    Handler             save_;
+    Handler             send_;
+    const std::size_t   limit_;
     std::vector<Sample> pool_;
 
 #if defined(SHM_IPC_HAS_BOOST_LOCKFREE)
@@ -303,15 +314,16 @@ private:
     shm_ipc::BoundedMpmcQueue<std::size_t> ready_;
 #endif
 
-    std::atomic<std::size_t>   used_{0};
-    std::atomic<std::uint64_t> processed_{0};
-    std::atomic<std::uint64_t> full_{0};
-    std::atomic<std::uint64_t> resourceDrops_{0};
-    std::atomic<std::uint64_t> saveErrors_{0};
-    std::atomic<std::uint64_t> sendErrors_{0};
-    std::atomic<bool>          stopped_{false};
-    std::atomic<bool>          waiting_{false};
-    std::mutex                 waitMutex_;
-    std::condition_variable    cv_;
-    std::thread                worker_;
+    // False Sharing 방지: 생산자 / 소비자 / 대기 제어 원자 변수를 64B 캐시라인 분리
+    alignas(64) std::atomic<std::size_t>   used_{0};
+    alignas(64) std::atomic<std::uint64_t> full_{0};
+    std::atomic<std::uint64_t>             resourceDrops_{0};
+    alignas(64) std::atomic<std::uint64_t> processed_{0};
+    std::atomic<std::uint64_t>             saveErrors_{0};
+    std::atomic<std::uint64_t>             sendErrors_{0};
+    alignas(64) std::atomic<bool>          stopped_{false};
+    alignas(64) std::atomic<bool>          waiting_{false};
+    std::mutex                             waitMutex_;
+    std::condition_variable                cv_;
+    std::thread                            worker_;
 };

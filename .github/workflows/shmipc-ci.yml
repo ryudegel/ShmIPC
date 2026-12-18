@@ -1,0 +1,212 @@
+name: ShmIPC Build, Mixed & Perf CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_scale_matrix:
+        description: "Run 20~100 subscriber sustained rate & mixed load matrix"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-gate:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC Native
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            extra_flags: "-DSHM_IPC_NO_BOOST"
+            install_boost: false
+          - name: Linux GCC Boost
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            extra_flags: ""
+            install_boost: true
+          - name: Linux Clang Native
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            extra_flags: "-DSHM_IPC_NO_BOOST"
+            install_boost: false
+          - name: Windows MSVC Native
+            os: windows-latest
+            extra_flags: "/DSHM_IPC_NO_BOOST"
+            install_boost: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Boost (Linux)
+        if: matrix.install_boost
+        run: sudo apt-get update && sudo apt-get install -y libboost-dev
+
+      - name: Configure & Build (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror ${{ matrix.extra_flags }}"
+          cmake --build build -j
+
+      - name: Configure & Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -B build -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /wd4324 ${{ matrix.extra_flags }}"
+          cmake --build build --config Release
+
+      - name: Run Functional, Mixed, Chaos & Idle Gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p perf_logs
+          BIN=./build/shm_ring_test
+          if [ "${RUNNER_OS}" = "Windows" ]; then BIN=./build/Release/shm_ring_test.exe; fi
+          TAG=$(echo "${{ matrix.name }}" | tr ' ' '_' | tr '[:upper:]' '[:lower:]')
+          LOG="perf_logs/gate_${TAG}.log"
+          failed=0
+          run_case() {
+            "$@" 2>&1 | tee -a "$LOG" || failed=1
+          }
+
+          echo "=== [1/5] Direct Latency Gate (1400B, 2000 msg/s, 2 Subs) ===" | tee -a "$LOG"
+          run_case "$BIN" --role bench --domain 11 --subs 2 --sizes 1400 --counts 1000 --rate 2000
+
+          echo "=== [2/5] AsyncDispatchQueue Latency Gate (1400B, 2000 msg/s, 2 Subs) ===" | tee -a "$LOG"
+          run_case "$BIN" --role bench --domain 12 --subs 2 --sizes 1400 --counts 1000 --rate 2000 --via-async-queue
+
+          echo "=== [3/5] Mixed Workload (HF Varied-Size SHM + LF UDP + 0/s Idle Apps) ===" | tee -a "$LOG"
+          run_case "$BIN" --role mixed --domain 13 --hf-pubs 2 --hf-subs 8 --lf-subs 3 --idle-subs 3 \
+            --rate 5000 --duration 4 --coalesce-us 2000
+
+          echo "=== [4/5] Chaos Test (Multi-Pub/Sub Random Add/Del/Hard-Kill) ===" | tee -a "$LOG"
+          run_case "$BIN" --role chaos --domain 14 --pubs 3 --subs 6 --size 1400 \
+            --rate 1500 --duration 5 --interval-ms 300
+
+          echo "=== [5/5] Zero-Traffic Idle CPU Check (10 Subs, 3s) ===" | tee -a "$LOG"
+          run_case "$BIN" --role idle --domain 15 --subs 10 --duration 3
+
+          grep '^PERF_JSON ' "$LOG" | sed 's/^PERF_JSON //' > "perf_logs/gate_${TAG}.jsonl" || failed=1
+          exit "$failed"
+
+      - name: Upload Gate Logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-logs-${{ strategy.job-index }}
+          path: perf_logs/
+
+  scale-matrix-linux:
+    name: Linux Scale & Mixed Performance Matrix (20~100 Subs)
+    runs-on: ubuntu-latest
+    needs: build-and-gate
+    timeout-minutes: 25
+    if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_scale_matrix)) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Release (Linux GCC Native)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror -DSHM_IPC_NO_BOOST"
+          cmake --build build -j
+
+      - name: Print Environment Info
+        run: |
+          echo "CPU Cores: $(nproc)"
+          df -h /dev/shm
+
+      - name: Run Sustained Rate Matrix, Mixed High-Load & Burst Check
+        run: |
+          set -euo pipefail
+          mkdir -p perf_logs
+          OUT="perf_logs/scale_matrix_linux.log"
+          JSONL="perf_logs/scale_matrix_linux.jsonl"
+          : > "$OUT"
+          : > "$JSONL"
+          failed=0
+          run_case() {
+            "$@" 2>&1 | tee -a "$OUT" || failed=1
+          }
+
+          # 6단계 정속 시험 (1,400B, Doorbell Coalescing 2ms, Topic-Scoped BP 80%)
+          CASES=(
+            "5000 20 10000"
+            "10000 20 15000"
+            "25000 20 25000"
+            "25000 40 25000"
+            "25000 80 25000"
+            "25000 100 25000"
+          )
+          DOM=30
+          for c in "${CASES[@]}"; do
+            read -r RATE SUBS CNT <<< "$c"
+            echo "=== Sustained: rate=${RATE} subs=${SUBS} count=${CNT} ===" | tee -a "$OUT"
+            run_case ./build/shm_ring_test --role bench --domain "$DOM" \
+              --subs "$SUBS" --sizes 1400 --counts "$CNT" --rate "$RATE" \
+              --coalesce-us 2000
+            DOM=$((DOM + 1))
+          done
+
+          echo "=== Mixed High-Load: 2 HF Pubs (20k/s varied 64..1900B) -> 40 HF Subs + 8 LF UDP + 8 Idle 0/s ===" | tee -a "$OUT"
+          run_case ./build/shm_ring_test --role mixed --domain 40 \
+            --hf-pubs 2 --hf-subs 40 --lf-subs 8 --idle-subs 8 \
+            --rate 20000 --duration 5 --coalesce-us 2000
+
+          echo "=== Max Burst Backpressure Check: 80 Subs, 25,000 msgs (--rate 0) ===" | tee -a "$OUT"
+          run_case ./build/shm_ring_test --role bench --domain 41 \
+            --subs 80 --sizes 1400 --counts 25000 --rate 0 --coalesce-us 2000
+
+          echo "=== Idle CPU Check: 40 Subs, 3s ===" | tee -a "$OUT"
+          run_case ./build/shm_ring_test --role idle --domain 42 --subs 40 --duration 3
+
+          grep '^PERF_JSON ' "$OUT" | sed 's/^PERF_JSON //' > "$JSONL" || failed=1
+          exit "$failed"
+
+      - name: Write GitHub Step Summary
+        if: always()
+        run: |
+          python3 - << 'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          p = "perf_logs/scale_matrix_linux.jsonl"
+          if not os.path.exists(p):
+              print("No PERF_JSON results generated.")
+              raise SystemExit(0)
+          print("## ShmIPC Scale & Mixed Matrix Results\n")
+          print("| Test | Subs | Rate | Recv / Expected | Loss | Ov | Avg(us) | P99(us) | P99.9(us) | Doorbell% | MaxOcc% | TotalCPU% | Status |")
+          print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+          for line in open(p):
+              d = json.loads(line)
+              t = d.get("test", "")
+              st = "PASS" if d.get("pass") else "FAIL"
+              if t == "bench":
+                  print(f"| bench | {d['subs']} | {d['rate']} | {d['received']}/{d['expected']} | {d['loss']} | {d['overrun_events']}({d['overrun_skipped']}) | {d['avg_us']} | {d['p99_us']} | {d['p999_us']} | {d['doorbell_pct']}% | {d['max_ring_occ_pct']}% | {d['total_cpu_pct']}% | {st} |")
+              elif t == "mixed":
+                  print(f"| mixed | HF:{d['hf_subs']}/LF:{d['lf_subs']}/Idle:{d['idle_subs']} | mixed | HF:{d['hf_recv']}/{d['hf_expected']} LF:{d['lf_recv']}/{d['lf_expected']} Idle:{d['idle_recv']}/{d['idle_expected']} | 0 | HF:{d['hf_ov']}/Idle:{d['idle_ov']} | - | - | - | {d['doorbell_pct']}% | - | {d['total_cpu_pct']}% (Idle:{d['idle_cpu_pct']}%) | {st} |")
+              elif t == "idle":
+                  print(f"| idle | {d['subs']} | 0 | - | 0 | 0 | - | - | - | 0% | 0% | {d['total_cpu_pct']}% ({d['per_proc_cpu_pct']}%/proc) | {st} |")
+          EOF
+
+      - name: Upload Scale Matrix Artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shmipc-scale-matrix-logs
+          path: perf_logs/

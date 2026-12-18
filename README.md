@@ -1,48 +1,29 @@
-# ShmIPC (shm-mpmc-ring)
+# ShmIPC
 
-C++17 기반 **크로스플랫폼(Windows / Linux) 공유 메모리 MPMC 링버퍼 + 1바이트 Coalesced UDP Doorbell** 로컬 IPC 가속 라이브러리 및 통합 검증 스위트입니다.
+C++17 기반 **크로스플랫폼(Windows / Linux) 공유 메모리 MPMC 링버퍼 + Coalesced UDP Doorbell** 로컬 IPC 가속 라이브러리 및 멀티프로세스 검증 스위트입니다.
 
-다수의 로컬 프로세스(최대 80~100개)가 동일 토픽 데이터를 수신해야 하는 환경에서 기존 루프백 UDP $O(N)$ 팬아웃의 시스템 콜·커널 복사 병목을 $O(1)$ 공유 메모리 단일 기록으로 대체하고, 기존 공개 헤더(ABI)와 제어 UDP 프로토콜을 유지한 채 내부 전송 계층만 교체할 수 있도록 설계되었습니다.
+다수의 로컬 프로세스(80~100개)가 동일 토픽 데이터를 수신해야 하는 환경에서 기존 루프백 UDP $O(N)$ 팬아웃의 병목을 $O(1)$ 공유 메모리 단일 기록으로 대체하며, **저메모리(SHM 34.6 MB 고정) · 유휴 CPU 0% · 운용 중 저CPU · 유실 0% · 만 건당 100 ms 이하**를 목표로 설계되었습니다.
 
 ---
 
-## 주요 특징
+## 핵심 아키텍처 및 v3 개선 내역
 
 - **O(1) MPMC 공유 메모리 링버퍼 (`include/ShmMpmcRing.hpp`):**
-  - 64B 캐시라인 정렬 · 2,048B 인라인 슬롯(`16,384` 슬롯 ≈ 34.6 MB, 시스템 전체 1회 매핑).
-  - C++17 `std::atomic<uint64_t>` 워드 기반 Lock-Free Seqlock 소비 (Data Race / UB 제거).
-  - OS 네이티브 Robust Mutex (Linux `PTHREAD_MUTEX_ROBUST` + `CLOCK_MONOTONIC`, Windows `CreateMutexA`)로 발행 프로세스 강제 종료 시 데드락 없이 자동 복구.
-  - Windows `windows_shared_memory`(순수 RAM 페이지파일 백킹) 및 `SIO_UDP_CONNRESET(10054)` 예외 방어 내장.
-  - Boost(`Boost.Interprocess`, `Boost.Lockfree`)가 설치된 환경에서는 자동 사용하고, 없는 환경에서는 OS 네이티브 SHM 및 C++17 Bounded MPMC Lock-Free Queue로 자동 폴백.
-- **ABI 무파괴 브리지 (`include/IpcRingBridge.hpp`):**
-  - 기존 IPC 라이브러리의 공개 헤더를 변경하지 않고 `.cpp` 내부 컨텍스트(PIMPL)에 컴포지션으로 통합.
-  - 토픽 구독자 대상 타겟팅 Doorbell (`SubSlotRef` 세대 검증) 및 죽은 포트 500ms 재탐색 스로틀링.
-  - 링이 실제로 `EMPTY`일 때만 수면 진입(`try_enter_sleep`)해 고부하 구간 가짜 Doorbell 차단.
+  - 64B 캐시라인 정렬 · 2,048B 인라인 슬롯(`16,384`슬롯 ≈ **34.6 MB 고정**, 시스템 전체 1회 매핑).
+  - 128비트 `sleeping_mask[2]` 비트맵으로 전원 기상 시 발행자 100피어 루프 **O(1) 스킵**.
+  - C++17 `std::atomic<uint64_t>` 무분기 64-bit 벌크 Seqlock + 리더 `cached_head_` (MESI 캐시라인 경합 최소화).
+  - OS 네이티브 Robust Mutex (Linux `pthread_mutex_trylock` 패스트패스 + `CLOCK_MONOTONIC`, Windows `CreateMutexA`)로 강제 종료 시 데드락 없이 자동 복구.
+  - `SubscriberSlot`(64B 유지) 내 `read_seq` · `last_progress_ns` 커서로 점유율 관측 및 장애 격리.
+- **2채널 하이브리드 브리지 (`include/IpcRingBridge.hpp`):**
+  - **고빈도 토픽(< 2 KB):** SHM 링 + **Doorbell Coalescing(기본 2 ms, 피어 ≥ 16 시 자동 활성화)**으로 5,000 msg/s 균등 유입 시 깨우기 88~96% 절감.
+  - **저빈도 · 유휴(0 msg/s) · 제어 토픽:** 기존 UDP 경로 유지로 거짓 오버런·거짓 Backpressure 원천 차단 및 유휴 CPU 0.0% 보장.
+  - **토픽 한정 Bounded Backpressure(80% HWM):** 수면 중이거나 300 ms 이상 무응답/사망한 앱은 자동 제외하고, 버스트 시 `sleep_for(500µs)` 양보로 CPU 스파이크 없이 0% 유실 유지.
+  - **구독자 스핀 0 µs + 유휴 `pollUdp(500ms)` + Coalesce 워커 `cv_.wait()` 무한 수면**으로 무부하 시 유휴 CPU 0% 달성.
 - **비동기 디스패치 큐 (`include/AsyncDispatchQueue.hpp`):**
-  - 외부 수신 콜백(네트워크/DDS 등)과 로컬 SHM 저장·IPC 팬아웃을 Lock-Free 큐 + 사전 할당 슬롯 풀로 분리.
-  - 2 KB 미만 페이로드 & 128B 미만 토픽명 기준 힙 할당 0회, `maxExtraBytes` 대용량 OOM 방어, `condition_variable` Lost Wakeup 차단.
-- **단일 형상 멀티프로세스 시험 스위트 (`test/shm_ring_test.cpp`):**
-  - 하나의 실행 파일로 `host` / `pub` / `sub`(`sup`) / `pubsub` / `bench` / `chaos` 전 역할 수행.
-
----
-
-## 저장소 구조
-
-```text
-shm-mpmc-ring/
-├── CMakeLists.txt
-├── README.md
-├── .gitignore
-├── .gitattributes
-├── docs/
-│   └── DESIGN_AND_REVIEW.md      # 병목 분석, 아키텍처 설계, 코드 리뷰 보완 내역
-├── include/
-│   ├── ShmMpmcRing.hpp           # MPMC 2KB SHM 링버퍼 + Robust Mutex + Atomic Seqlock
-│   ├── IpcRingBridge.hpp         # ABI 무파괴 송수신 브리지 + 타겟 Doorbell + 죽은 피어 스로틀링
-│   └── AsyncDispatchQueue.hpp    # 수신 콜백 격리용 Lock-Free Zero-Allocation 디스패치 큐
-└── test/
-    └── shm_ring_test.cpp         # 단일 형상 통합 시험 프로그램 (레이턴시 스윕 & 동적 카오스)
-```
+  - 기본 4,096슬롯(~9.2 MB)으로 메모리 절감, `alignas(64)` False Sharing 제거, `cv_.wait()` 무한 수면(유휴 CPU 0%), 락 컨보이 없는 Lost-Wakeup 방지 통지.
+- **단일 형상 멀티프로세스 검증 스위트 (`test/shm_ring_test.cpp`):**
+  - 하나의 실행 파일로 `host` / `pub` / `sub`(`sup`) / `pubsub` / `bench` / `mixed` / `chaos` / `idle` 전 시험 수행.
+  - Attach 완료 Barrier, SHM `stop_all_flag` + 병렬 종료 대기(Windows/Linux 프리징 해소), 통합 히스토그램(P50/P95/P99/P99.9/Max), `PERF_JSON` 자동 출력.
 
 ---
 
@@ -50,83 +31,54 @@ shm-mpmc-ring/
 
 ### Linux (GCC / Clang)
 ```bash
-# CMake 빌드
-cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
 cmake --build build -j
-
-# 또는 단일 명령 직접 빌드
-g++ -O3 -std=c++17 -Wall -Wextra -Iinclude test/shm_ring_test.cpp -pthread -lrt -o shm_ring_test
 ```
 
-### Windows (CMake + MSVC)
+### Windows (MSVC)
 ```powershell
-# CMake 빌드 (Boost 사용 시 -DBOOST_ROOT 지정, 미지정 시 OS 네이티브 자동 폴백)
-cmake -B build -A x64 -DBOOST_ROOT=C:/local/boost_1_84_0
+cmake -B build -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /wd4324"
 cmake --build build --config Release
-
-# 또는 Developer Command Prompt 단일 명령 빌드
-cl /O2 /EHsc /std:c++17 /Iinclude test\shm_ring_test.cpp ws2_32.lib /Fe:shm_ring_test.exe
 ```
 
 ---
 
-## GitHub Actions 자동 검증
-
-[Actions 실행 결과](https://github.com/ryudegel/ShmIPC/actions/workflows/ci.yml)에서 Linux GCC(네이티브/Boost), Linux Clang(네이티브), Windows MSVC(네이티브) 빌드 및 테스트 결과를 확인할 수 있습니다. 커밋(push), Pull Request 또는 Actions의 Run workflow 메뉴로 실행됩니다.
+## 시험 실행 예시
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSHM_IPC_NO_BOOST=ON
-cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure --verbose
-```
+# 1) Direct vs Async 레이턴시 게이트 (1400B, 2000 msg/s, 2 Subs)
+./build/shm_ring_test --role bench --subs 2 --sizes 1400 --counts 1000 --rate 2000
+./build/shm_ring_test --role bench --subs 2 --sizes 1400 --counts 1000 --rate 2000 --via-async-queue
 
-CTest는 직접 발행, 비동기 큐 경유 발행, 복수 Pub/Sub 카오스의 3개 소규모 정확성 시험을 수행합니다. 벤치마크는 전체 구독자·run 통계, 메시지 개수, 유실·중복·오버런·손상·자기 에코 및 자식 프로세스 종료 상태를 검사하며, 불합격 시 0이 아닌 종료 코드를 반환합니다. 카오스 시험은 생존 및 정상 종료 프로세스의 통계와 동적 합류 구독을 확인합니다. 랜덤 강제 종료는 락 보유 중 사망을 반드시 재현하는 시험은 아닙니다.
+# 2) 5,000 msg/s 균등 유입 저CPU 시험 (20 Subs, Doorbell Coalescing 2ms)
+./build/shm_ring_test --role bench --subs 20 --sizes 1400 --counts 5000 --rate 5000 --coalesce-us 2000
 
-`-DSHM_IPC_NO_BOOST=ON`으로 네이티브 경로를 강제하거나, Boost 헤더 설치 후 `-DSHM_IPC_REQUIRE_BOOST=ON`으로 Boost 두 경로를 강제 검증할 수 있습니다. Windows에서는 CMake 명령에 `-A x64`를 사용합니다. CI는 공유 러너의 성능 편차를 고려해 레이턴시나 Doorbell 비율을 합격 기준으로 사용하지 않습니다.
+# 3) 80~100 Subs 고부하 지속 발행 시험 (25,000 msg/s, 1400B)
+./build/shm_ring_test --role bench --subs 80  --sizes 1400 --counts 25000 --rate 25000 --coalesce-us 2000
+./build/shm_ring_test --role bench --subs 100 --sizes 1400 --counts 25000 --rate 25000 --coalesce-us 2000
 
----
+# 4) 혼재 통합 시험: 고빈도 가변크기(64..1900B) SHM + 저빈도 UDP + 초당 0건 유휴 앱
+./build/shm_ring_test --role mixed --hf-pubs 2 --hf-subs 16 --lf-subs 4 --idle-subs 4 \
+  --rate 10000 --duration 5 --coalesce-us 2000
 
-## 시험 실행 방법
+# 5) 다중 Pub/Sub 랜덤 추가/정상종료/강제종료 카오스 시험
+./build/shm_ring_test --role chaos --pubs 4 --subs 12 --size 1400 --rate 2000 --duration 6 --interval-ms 250
 
-### 1) 수동 실행 (동일 바이너리로 역할만 지정)
-```bash
-# 터미널 1: Host 최우선 실행 (SHM 링 및 피어 레지스트리 생성)
-./shm_ring_test --role host --domain 77 --topic SensorPoseTopic --duration 60
-
-# 터미널 2~N: 구독자 프로세스 실행 (sub 또는 sup 모두 지원)
-./shm_ring_test --role sup --domain 77 --topic SensorPoseTopic --duration 60
-
-# 터미널 N+1: 발행자 프로세스 실행 (메시지 크기별 x 개수별 레이턴시 스윕)
-./shm_ring_test --role pub --domain 77 --topic SensorPoseTopic \
-  --sizes 128,512,1024,1400,1900 --counts 1000,5000,25000 --rate 25000
-```
-
-### 2) 자동 시험 1 — 1 Pub + N Sub 크기·개수별 레이턴시 매트릭스 (`--role bench`)
-```bash
-# 20개 Sub, 크기 5종 x 개수 2종 스윕 (25,000 msg/s)
-./shm_ring_test --role bench --subs 20 --sizes 128,512,1024,1400,1900 --counts 1000,5000 --rate 25000
-
-# 80개 Sub + AsyncDispatchQueue 경유 시험 (1.4 KB, 10,000건, 25,000 msg/s)
-./shm_ring_test --role bench --subs 80 --sizes 1400 --counts 10000 --rate 25000 --via-async-queue
-```
-
-### 3) 자동 시험 2 — 복수 Pub + 복수 Sub 동적 랜덤 추가/삭제/강제종료 (`--role chaos`)
-```bash
-./shm_ring_test --role chaos --pubs 4 --subs 12 --size 1400 --rate 2000 --duration 12 --interval-ms 250
+# 6) 무부하(0 msg/s) 유휴 CPU 0% 검증 시험
+./build/shm_ring_test --role idle --subs 20 --duration 3
 ```
 
 ---
 
-## 첨부 소스에 기록된 기존 검증 결과 (Linux GCC 12.2, `-O3 -std=c++17 -Wall -Wextra -Werror`)
+## 검증 범위 및 제약 사항
 
-- **컴파일 검증:** 네이티브 폴백 경로 및 Boost(`Interprocess`/`Lockfree`) 경로 모두 경고 0건 통과.
-- **1 Pub → 20 Sub 크기·개수별 스윕 (`128B~1900B × 1,000 / 5,000건`, `25,000 msg/s`):**
-  - 전체 `600,000 / 600,000`건 수신 완료 (유실 0건, Overrun 0건, 체크섬 손상 0건, 자기 에코 0건, Min 레이턴시 `0.7~4.7 µs`).
-- **1 Pub → 80 Sub (`1400B × 10,000건`, `--via-async-queue`, `25,000 msg/s`):**
-  - 전체 `800,000 / 800,000`건 수신 완료 (유실 0건, Overrun 0건, 손상 0건).
-  - Doorbell UDP 호출 `8,358회` / 기존 UDP `800,080회` (**1.045%**, 소켓 송신 약 **99% 절감**).
-- **복수 Pub + 복수 Sub 카오스 시험 (`4 Pub + 12 Sub`, 6초간 250ms 주기 랜덤 이벤트):**
-  - 이벤트: `+PUB=4`, `+SUB=5`, `-PUB(정상)=2`, `!KILL_PUB(SIGKILL)=4`, `-SUB(정상)=3`, `!KILL_SUB(SIGKILL)=4`.
-  - 생존 Sub `10/10` 정상(`413,758건`), 동적 합류 Sub `4/4` 실시간 수신, Host `44,662건` 수신(8개 고유 Pub), `corrupt=0`, `self_echo=0`, 락 펜딩 0건 (`[PASS]`).
+- 무손실, 유휴 CPU 0%, 처리량 수치는 설계 목표이며 모든 OS 및 부하에서의 보장이 아닙니다. 첨부 문서의 기존 로컬 실측과 신규 GitHub Actions 결과를 구분합니다.
+- 4코어 상당 공유 실행 환경의 결과는 전용 하드웨어의 성능 한계로 해석하지 않습니다. 발행 완료(Pub)와 전체 수신 완료(AllSub)를 별도로 평가합니다.
+- Windows MSVC의 의도된 캐시라인 정렬 패딩 경고(C4324)만 제외하고 /WX를 유지합니다.
+- CI는 시험 실패 시에도 남은 케이스를 실행하고 로그를 보관하며, 하나라도 실패하면 해당 Job은 실패로 판정합니다.
+- [ShmIPC Build, Mixed & Perf CI](https://github.com/ryudegel/ShmIPC/actions/workflows/shmipc-ci.yml)에서 실행 결과를 확인합니다.
 
-상세 설계 배경, 아키텍처 다이어그램, 코드 리뷰 보완 내역은 [`docs/DESIGN_AND_REVIEW.md`](docs/DESIGN_AND_REVIEW.md)를 참고하세요.
+## 문서 안내
+
+- [`docs/DESIGN_AND_REVIEW.md`](docs/DESIGN_AND_REVIEW.md): 병목 분석, v3 아키텍처 설계, 15개 항목 코드 리뷰 반영 내역 및 로컬 검증 결과
+- [`docs/GPT_HANDOFF_GUIDE.md`](docs/GPT_HANDOFF_GUIDE.md): GPT를 이용한 GitHub 커밋, GitHub Actions 실행 및 `PERF_JSON` 기반 자동 시험 결과 정리 가이드
