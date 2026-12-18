@@ -253,7 +253,7 @@ private:
 // SHM 토픽별 IPC 포트 관리 테이블 + 기동/스테이지 완료 Barrier / 종료 신호
 // ============================================================================
 constexpr uint32_t PEER_REG_MAGIC    = 0x50524534u; // "PRE4"
-constexpr uint32_t MAX_TOPICS_IN_REG = 16;
+constexpr uint32_t MAX_TOPICS_IN_REG = 64;
 constexpr uint32_t MAX_PEERS_PER_TOP = 128;
 
 struct PeerPortRecord {
@@ -288,7 +288,7 @@ public:
     bool open(int domain_id, bool create_mode) {
         close();
         const size_t sz = sizeof(PeerRegistryShm);
-        const std::string name = "shm_test_peer_reg_v4_d" + std::to_string(domain_id);
+        const std::string name = "shm_test_peer_reg_v5_d" + std::to_string(domain_id);
 #ifdef _WIN32
         const std::string wname = "Local\\" + name;
         if (create_mode) {
@@ -343,7 +343,7 @@ public:
             }
         }
 #ifdef _WIN32
-        if (!mtx_.init_named("shm_test_peer_reg_v4_mtx_d" + std::to_string(domain_id))) {
+        if (!mtx_.init_named("shm_test_peer_reg_v5_mtx_d" + std::to_string(domain_id))) {
             close();
             return false;
         }
@@ -358,7 +358,7 @@ public:
 
     static void unlink_posix(int domain_id) noexcept {
 #ifndef _WIN32
-        const std::string pname = "/shm_test_peer_reg_v4_d" + std::to_string(domain_id);
+        const std::string pname = "/shm_test_peer_reg_v5_d" + std::to_string(domain_id);
         ::shm_unlink(pname.c_str());
 #else
         (void)domain_id;
@@ -1284,6 +1284,7 @@ inline void pace_until_ns(uint64_t target_ns, uint32_t pace_quantum_us = 200) no
 // CLI 파싱
 // ============================================================================
 struct Config {
+    int apps=20, hf_topics=1, overlap=1, node_index=-1;
     bool sync_route = false;
     std::string role       = "bench";
     int         domain_id  = 77;
@@ -1360,6 +1361,7 @@ std::string join_u32_csv(const std::vector<uint32_t>& v) {
 void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " --role <host|agent|pub|sub|sup|pubsub|bench|mixed|chaos|idle|sustained|burst-cycle> [options]\n"
+        << "  --role topology --apps N --hf-topics N --overlap N --pubs N\n"
         << "  --domain <id>              SHM domain id (default: 77)\n"
         << "  --topic <name>             Topic name (default: SensorPoseTopic)\n"
         << "  --channel <shm|udp>        Transport channel for pub/sub (default: shm)\n"
@@ -1409,6 +1411,10 @@ Config parse_args(int argc, char* argv[]) {
             return argv[++i];
         };
         if      (a == "--role")               c.role             = need();
+        else if (a == "--apps") c.apps=std::stoi(need());
+        else if (a == "--hf-topics") c.hf_topics=std::stoi(need());
+        else if (a == "--overlap") c.overlap=std::stoi(need());
+        else if (a == "--node-index") c.node_index=std::stoi(need());
         else if (a == "--domain")             c.domain_id        = std::stoi(need());
         else if (a == "--topic")              c.topic            = need();
         else if (a == "--channel")            c.channel          = need();
@@ -3844,6 +3850,8 @@ int run_route_check(const Config& cfg) {
     return pass ? 0 : 1;
 }
 
+#include "topology_suite.inc"
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -3859,6 +3867,8 @@ int main(int argc, char* argv[]) {
     if (cfg.role == "pub-sustained")   return run_pub_sustained_worker(cfg);
     if (cfg.role == "pub-burst-cycle") return run_pub_burst_cycle_worker(cfg);
     if (cfg.role == "bench")           return run_bench_suite(cfg);
+    if (cfg.role == "topology") return run_topology(cfg);
+    if (cfg.role == "topology-worker") return run_topology_worker(cfg);
     if (cfg.role == "route-check")     return run_route_check(cfg);
     if (cfg.role == "mixed")           return run_mixed_suite(cfg);
     if (cfg.role == "chaos")           return run_chaos_suite(cfg);

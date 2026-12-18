@@ -222,6 +222,23 @@ jobs:
           run_case "Win Mixed 10 HF + 4 LF + 4 Idle" "$BIN" --role mixed --domain 75 --hf-pubs 2 --hf-subs 10 --lf-subs 4 --idle-subs 4 --rate 10000 --duration 5 --coalesce-us 1000
           run_case "Win Sync route 20 HF + 4 LF + 4 Idle, 25k/s" "$BIN" --role mixed --sync-route --domain 76 --hf-pubs 1 --hf-subs 20 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 10 --coalesce-us 1000
 
+          run_case "Topology apps=5 pubs=1 topics=1 overlap=1 min=16" \
+            "$BIN" --role topology --domain 87 --apps 5 --pubs 1 --hf-topics 1 --overlap 1 --lf-subs 1 --idle-subs 1 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=20 pubs=2 topics=1 overlap=1 min=16" \
+            "$BIN" --role topology --domain 87 --apps 20 --pubs 2 --hf-topics 1 --overlap 1 --lf-subs 2 --idle-subs 2 --rate 10000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=20 pubs=2 topics=5 overlap=2 min=16" \
+            "$BIN" --role topology --domain 87 --apps 20 --pubs 2 --hf-topics 5 --overlap 2 --lf-subs 2 --idle-subs 2 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=20 pubs=2 topics=5 overlap=2 min=1" \
+            "$BIN" --role topology --domain 87 --apps 20 --pubs 2 --hf-topics 5 --overlap 2 --lf-subs 2 --idle-subs 2 --rate 25000 --duration 5 --coalesce-min-peers 1
+          run_case "Topology apps=40 pubs=5 topics=10 overlap=2 min=16" \
+            "$BIN" --role topology --domain 87 --apps 40 --pubs 5 --hf-topics 10 --overlap 2 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=80 pubs=2 topics=20 overlap=1 min=16" \
+            "$BIN" --role topology --domain 87 --apps 80 --pubs 2 --hf-topics 20 --overlap 1 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=100 pubs=1 topics=1 overlap=1 min=16" \
+            "$BIN" --role topology --domain 87 --apps 100 --pubs 1 --hf-topics 1 --overlap 1 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=100 pubs=5 topics=20 overlap=3 min=16" \
+            "$BIN" --role topology --domain 87 --apps 100 --pubs 5 --hf-topics 20 --overlap 3 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 5 --coalesce-min-peers 16
+
           grep '^PERF_JSON ' "$OUT" | sed 's/^PERF_JSON //' > "$JSONL" || true
           exit "$FAILURES"
 
@@ -431,6 +448,23 @@ jobs:
                 --hf-pubs 1 --hf-subs "$S" --lf-subs 4 --idle-subs 4 \
                 --rate 25000 --duration 10 --coalesce-us "${COAL_US}" --bp-soft-pct "${SOFT_BP}"
           done
+
+          run_case "Topology apps=5 pubs=1 topics=1 overlap=1 min=16" \
+            ./build/shm_ring_test --role topology --domain 87 --apps 5 --pubs 1 --hf-topics 1 --overlap 1 --lf-subs 1 --idle-subs 1 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=20 pubs=2 topics=1 overlap=1 min=16" \
+            ./build/shm_ring_test --role topology --domain 87 --apps 20 --pubs 2 --hf-topics 1 --overlap 1 --lf-subs 2 --idle-subs 2 --rate 10000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=20 pubs=2 topics=5 overlap=2 min=16" \
+            ./build/shm_ring_test --role topology --domain 87 --apps 20 --pubs 2 --hf-topics 5 --overlap 2 --lf-subs 2 --idle-subs 2 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=20 pubs=2 topics=5 overlap=2 min=1" \
+            ./build/shm_ring_test --role topology --domain 87 --apps 20 --pubs 2 --hf-topics 5 --overlap 2 --lf-subs 2 --idle-subs 2 --rate 25000 --duration 5 --coalesce-min-peers 1
+          run_case "Topology apps=40 pubs=5 topics=10 overlap=2 min=16" \
+            ./build/shm_ring_test --role topology --domain 87 --apps 40 --pubs 5 --hf-topics 10 --overlap 2 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=80 pubs=2 topics=20 overlap=1 min=16" \
+            ./build/shm_ring_test --role topology --domain 87 --apps 80 --pubs 2 --hf-topics 20 --overlap 1 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=100 pubs=1 topics=1 overlap=1 min=16" \
+            ./build/shm_ring_test --role topology --domain 87 --apps 100 --pubs 1 --hf-topics 1 --overlap 1 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 5 --coalesce-min-peers 16
+          run_case "Topology apps=100 pubs=5 topics=20 overlap=3 min=16" \
+            ./build/shm_ring_test --role topology --domain 87 --apps 100 --pubs 5 --hf-topics 20 --overlap 3 --lf-subs 4 --idle-subs 4 --rate 25000 --duration 5 --coalesce-min-peers 16
 
           # Dedicated repeated 25k burst regression (preserve all per-cycle records).
           for S in 1 20 40 80 100; do

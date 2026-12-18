@@ -147,6 +147,14 @@ def main():
             print(f"| idle | {det} | {cpu} | 0 traffic | {st} |")
         print()
 
+    topology = [r for r in recs if r.get("test") == "topology"]
+    if topology:
+        print("### Topology (applications, publishers, topic memberships)\n")
+        print("| Apps | Pubs | Topics | Overlap | Coal min | Rate | Published | Recv/Expected | SendFail (Writer/BP) | API P99/Max us | CPU us | PSS KB | Status |")
+        print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        for d in topology:
+            print(f"| {d['apps']} | {d['pubs']} | {d['topics']} | {d['overlap']} | {d['coalesce_min_peers']} | {d['rate']} | {d['published']} | {d['received']}/{d['expected']} | {d['send_failures']} ({d.get('writer_busy',0)}/{d.get('bp_rejected',0)}) | {d['api_p99_us']}/{d['api_max_us']} | {d['cpu_us']} | {d['total_pss_kb']} | {'PASS' if d['pass'] else 'FAIL'} |")
+        print()
     return 0
 
 
