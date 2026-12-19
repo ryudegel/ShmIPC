@@ -1,6 +1,8 @@
 name: SHM4 Multi-Ring & Doorbell Benchmark
 
 on:
+  push:
+    branches: [ main ]
   workflow_dispatch:
     inputs:
       os_target:
@@ -73,7 +75,7 @@ jobs:
         id: filter
         shell: bash
         run: |
-          TARGET="${{ inputs.os_target }}"
+          TARGET="${{ inputs.os_target || 'both' }}"
           CUR="${{ matrix.os_label }}"
           if [ "$TARGET" = "both" ] || [ "$TARGET" = "$CUR" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -112,14 +114,14 @@ jobs:
 
           mkdir -p bench_out
           "$BIN" \
-            --scenario "${{ inputs.scenario }}" \
-            --rings "${{ inputs.rings }}" \
-            --subs "${{ inputs.subs_per_ring }}" \
-            --rate "${{ inputs.rate_per_ring }}" \
-            --payload "${{ inputs.payload_bytes }}" \
-            --duration "${{ inputs.duration_sec }}" \
-            --idle-timeout-ms "${{ inputs.idle_timeout_ms }}" \
-            --lock-timeout-us "${{ inputs.lock_timeout_us }}" \
+            --scenario "${{ inputs.scenario || 'all' }}" \
+            --rings "${{ inputs.rings || '20' }}" \
+            --subs "${{ inputs.subs_per_ring || '10' }}" \
+            --rate "${{ inputs.rate_per_ring || '5000' }}" \
+            --payload "${{ inputs.payload_bytes || '1400' }}" \
+            --duration "${{ inputs.duration_sec || '3' }}" \
+            --idle-timeout-ms "${{ inputs.idle_timeout_ms || '50' }}" \
+            --lock-timeout-us "${{ inputs.lock_timeout_us || '2000' }}" \
             $STRICT_FLAG | tee "bench_out/shm4_bench_${{ matrix.os_label }}.log"
 
           grep "^SHM4_BENCH_JSON " "bench_out/shm4_bench_${{ matrix.os_label }}.log" \
