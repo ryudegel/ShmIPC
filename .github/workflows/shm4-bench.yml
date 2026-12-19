@@ -1,0 +1,154 @@
+name: SHM4 Multi-Ring & Doorbell Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_target:
+        description: "Target OS (both, linux, windows)"
+        type: choice
+        options:
+          - both
+          - linux
+          - windows
+        default: both
+      scenario:
+        description: "Benchmark scenario"
+        type: choice
+        options:
+          - all
+          - hot-ring
+          - 20-rings
+          - burst
+          - idle-sweep
+          - custom
+        default: all
+      rings:
+        description: "Ring count (used when scenario=custom, 1..64)"
+        type: string
+        default: "20"
+      subs_per_ring:
+        description: "Subscribers per ring (e.g. 5, 10, 20)"
+        type: string
+        default: "10"
+      rate_per_ring:
+        description: "Publish rate msg/s per ring (for hot-ring / custom)"
+        type: string
+        default: "5000"
+      payload_bytes:
+        description: "Inline payload size in bytes (16..2048)"
+        type: string
+        default: "1400"
+      duration_sec:
+        description: "Duration in seconds per scenario"
+        type: string
+        default: "3"
+      idle_timeout_ms:
+        description: "RingWakeWaiter idle_timeout_ms (e.g. 50, 100, 200)"
+        type: string
+        default: "50"
+      lock_timeout_us:
+        description: "Publisher mutation_mtx lock_timeout_us"
+        type: string
+        default: "2000"
+      strict_pass:
+        description: "Fail workflow if any benchmark scenario reports BP/Busy/Loss"
+        type: boolean
+        default: false
+
+jobs:
+  shm4-bench:
+    name: SHM4 Bench (${{ matrix.os_label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_label: linux
+            runner: ubuntu-latest
+          - os_label: windows
+            runner: windows-latest
+
+    steps:
+      - name: Check OS filter
+        id: filter
+        shell: bash
+        run: |
+          TARGET="${{ inputs.os_target }}"
+          CUR="${{ matrix.os_label }}"
+          if [ "$TARGET" = "both" ] || [ "$TARGET" = "$CUR" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Configure & Build (Linux)
+        if: steps.filter.outputs.run == 'true' && runner.os == 'Linux'
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON
+          cmake --build build --target shm4_bench_test -j
+
+      - name: Configure & Build (Windows MSVC)
+        if: steps.filter.outputs.run == 'true' && runner.os == 'Windows'
+        run: |
+          cmake -B build -A x64 -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON
+          cmake --build build --config Release --target shm4_bench_test
+
+      - name: Run SHM4 Benchmark
+        if: steps.filter.outputs.run == 'true'
+        shell: bash
+        run: |
+          BIN=./build/shm4_bench_test
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BIN=./build/Release/shm4_bench_test.exe
+          fi
+          STRICT_FLAG=""
+          if [ "${{ inputs.strict_pass }}" = "true" ]; then
+            STRICT_FLAG="--strict"
+          fi
+
+          mkdir -p bench_out
+          "$BIN" \
+            --scenario "${{ inputs.scenario }}" \
+            --rings "${{ inputs.rings }}" \
+            --subs "${{ inputs.subs_per_ring }}" \
+            --rate "${{ inputs.rate_per_ring }}" \
+            --payload "${{ inputs.payload_bytes }}" \
+            --duration "${{ inputs.duration_sec }}" \
+            --idle-timeout-ms "${{ inputs.idle_timeout_ms }}" \
+            --lock-timeout-us "${{ inputs.lock_timeout_us }}" \
+            $STRICT_FLAG | tee "bench_out/shm4_bench_${{ matrix.os_label }}.log"
+
+          grep "^SHM4_BENCH_JSON " "bench_out/shm4_bench_${{ matrix.os_label }}.log" \
+            | sed 's/^SHM4_BENCH_JSON //' > "bench_out/shm4_bench_${{ matrix.os_label }}.jsonl" || true
+
+      - name: Publish Markdown Summary
+        if: always() && steps.filter.outputs.run == 'true'
+        shell: bash
+        run: |
+          python3 - << 'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          os_label = "${{ matrix.os_label }}"
+          path = f"bench_out/shm4_bench_{os_label}.jsonl"
+          print(f"### SHM4 Benchmark Results ({os_label})")
+          print("| Scenario | Rings | Subs/Ring | Rate (msg/s) | BP Rej | Busy Rej | Loss | API Avg/P99 (us) | E2E P99 (us) | Doorbell % | CPU % | Result |")
+          print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|")
+          if os.path.exists(path):
+              for line in open(path, encoding="utf-8"):
+                  line = line.strip()
+                  if not line: continue
+                  r = json.loads(line)
+                  res = "PASS" if r["pass"] else "FAIL"
+                  print(f"| `{r['scenario']}` | {r['rings']} | {r['subs_per_ring']} | {r['actual_rate']:.0f} | {r['bp_rejected']} | {r['busy_rejected']} | {r['loss']} | {r['api_avg_us']:.1f} / {r['api_p99_us']:.1f} | {r['e2e_p99_us']:.1f} | {r['doorbell_pct']:.1f}% | {r['cpu_pct']:.1f}% | **{res}** |")
+          PY
+
+      - name: Upload Benchmark Artifacts
+        if: always() && steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shm4-bench-${{ matrix.os_label }}
+          path: bench_out/
+          retention-days: 14
