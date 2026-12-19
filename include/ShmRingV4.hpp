@@ -138,9 +138,52 @@ enum class PopStatusV4 : uint32_t {
 };
 
 enum class RetireStatusV4 : uint32_t {
-    COMPLETED      = 0u,
-    DEFERRED       = 1u, // Called from a thread holding a GatePin (self-callback safe)
+    COMPLETED       = 0u,
+    DEFERRED        = 1u, // Called from a thread holding a GatePin (self-callback safe)
     ALREADY_RETIRED = 2u
+};
+
+enum class ReapResultV4 : uint32_t {
+    Reaped        = 0u,
+    AlreadyAbsent = 1u,
+    RetryBusy     = 2u,
+    StaleIdentity = 3u,
+    Poisoned      = 4u,
+    Failed        = 5u
+};
+
+class PeerRegistryV4;
+class HostWatchdogV4;
+
+// Verified death proof: only PeerRegistryV4 / HostWatchdogV4 can construct a verified proof (P0-3)
+class DeadPeerProofV4 final {
+public:
+    DeadPeerProofV4() noexcept = default; // Unverified default (rejected by reap_dead_instance)
+
+    bool     is_verified() const noexcept { return verified_token_ == kVerifiedMagic && instance_id_ != 0ULL && host_epoch_ != 0ULL; }
+    uint64_t host_epoch() const noexcept { return host_epoch_; }
+    uint64_t instance_id() const noexcept { return instance_id_; }
+    uint32_t pid() const noexcept { return pid_; }
+    uint64_t registration_generation() const noexcept { return registration_generation_; }
+
+private:
+    friend class PeerRegistryV4;
+    friend class HostWatchdogV4;
+
+    static constexpr uint64_t kVerifiedMagic = 0xD3AD900F53484D34ULL;
+
+    DeadPeerProofV4(uint64_t host_epoch, uint64_t instance_id, uint32_t pid, uint64_t reg_gen) noexcept
+        : host_epoch_(host_epoch),
+          instance_id_(instance_id),
+          pid_(pid),
+          registration_generation_(reg_gen),
+          verified_token_(kVerifiedMagic) {}
+
+    uint64_t host_epoch_              = 0ULL;
+    uint64_t instance_id_             = 0ULL;
+    uint32_t pid_                     = 0u;
+    uint64_t registration_generation_ = 0ULL;
+    uint64_t verified_token_          = 0ULL;
 };
 
 struct RingConfigV4 {
@@ -886,40 +929,58 @@ public:
         return true;
     }
 
-    // Host central reclamation (requires verified kernel DEAD proof_flags)
-    bool reap_dead_instance(uint64_t dead_instance_id, uint32_t proof_flags = REG_PROOF_DEAD_KERNEL) noexcept {
-        GatePin pin(this);
-        if (!pin) return false;
-        auto* h = header_raw();
-        if (!h || dead_instance_id == 0ULL || (proof_flags & REG_PROOF_DEAD_KERNEL) == 0u) return false;
+    // Host central reclamation (P0-3: requires verified DeadPeerProofV4, no default bypass flag)
+    ReapResultV4 reap_dead_instance(const DeadPeerProofV4& proof, uint32_t lock_timeout_ms = 200u) noexcept {
+        if (!proof.is_verified()) return ReapResultV4::StaleIdentity;
 
-        const auto lr = acquire_mutation_lock_ms(2000u);
-        if (lr != RobustLockResultV4::ACQUIRED) return false;
-        if (is_poisoned_unlocked(h)) {
-            mutation_mtx_.unlock();
-            return false;
+        GatePin pin(this);
+        if (!pin) return ReapResultV4::Failed;
+        auto* h = header_raw();
+        if (!h) return ReapResultV4::Failed;
+
+        if (h->host_epoch.load(std::memory_order_acquire) != proof.host_epoch()) {
+            return ReapResultV4::StaleIdentity;
         }
 
-        bool reaped = false;
+        const auto lr = acquire_mutation_lock_ms(lock_timeout_ms);
+        if (lr == RobustLockResultV4::TIMEOUT) return ReapResultV4::RetryBusy;
+        if (lr == RobustLockResultV4::POISONED) return ReapResultV4::Poisoned;
+        if (lr != RobustLockResultV4::ACQUIRED) return ReapResultV4::Failed;
+
+        if (is_poisoned_unlocked(h)) {
+            mutation_mtx_.unlock();
+            return ReapResultV4::Poisoned;
+        }
+        if (h->host_epoch.load(std::memory_order_acquire) != proof.host_epoch()) {
+            mutation_mtx_.unlock();
+            return ReapResultV4::StaleIdentity;
+        }
+
+        ReapResultV4 res = ReapResultV4::AlreadyAbsent;
         for (uint32_t i = 0u; i < MAX_SUBSCRIBERS_V4; ++i) {
             auto& s = subs_raw()[i];
             const uint64_t sw = s.sleep_word.load(std::memory_order_acquire);
             if (sleep_word_state(sw) == SlotStateV4::FREE) continue;
-            if (s.instance_id.load(std::memory_order_relaxed) != dead_instance_id) continue;
+            if (s.instance_id.load(std::memory_order_relaxed) != proof.instance_id()) continue;
 
             const uint64_t old_ticket    = sleep_word_ticket(sw);
-            const uint32_t target_gen    = s.slot_gen.load(std::memory_order_relaxed) + 1u;
+            const uint32_t old_gen       = s.slot_gen.load(std::memory_order_relaxed);
+            if (old_ticket + 4ULL >= MAX_SLEEP_TICKET_V4 || old_gen >= MAX_SLOT_GEN_V4) {
+                mutation_mtx_.unlock();
+                return ReapResultV4::Failed;
+            }
+            const uint32_t target_gen    = old_gen + 1u;
             const uint64_t target_ticket = old_ticket + 2ULL;
             const uint64_t target_epoch  = h->membership_epoch.load(std::memory_order_relaxed) + 1ULL;
 
-            h->registry_journal.old_instance_id.store(dead_instance_id, std::memory_order_relaxed);
+            h->registry_journal.old_instance_id.store(proof.instance_id(), std::memory_order_relaxed);
             h->registry_journal.target_instance_id.store(0ULL, std::memory_order_relaxed);
             h->registry_journal.target_ticket.store(target_ticket, std::memory_order_relaxed);
             h->registry_journal.target_epoch.store(target_epoch, std::memory_order_relaxed);
             h->registry_journal.tx_slot_idx.store(static_cast<int32_t>(i), std::memory_order_relaxed);
             h->registry_journal.tx_op.store(static_cast<uint32_t>(RegistryTxOpV4::REAP), std::memory_order_relaxed);
             h->registry_journal.target_slot_gen.store(target_gen, std::memory_order_relaxed);
-            h->registry_journal.proof_flags.store(proof_flags, std::memory_order_relaxed);
+            h->registry_journal.proof_flags.store(REG_PROOF_DEAD_KERNEL, std::memory_order_relaxed);
             h->registry_journal.tx_pid.store(current_pid_v4(), std::memory_order_relaxed);
             h->registry_journal.tx_state.store(static_cast<uint64_t>(TxStateV4::TX_IN_PROGRESS), std::memory_order_release);
 
@@ -934,12 +995,12 @@ public:
 
             h->membership_epoch.store(target_epoch, std::memory_order_seq_cst);
             h->registry_journal.tx_state.store(static_cast<uint64_t>(TxStateV4::TX_IDLE), std::memory_order_release);
-            reaped = true;
+            res = ReapResultV4::Reaped;
             break;
         }
 
         mutation_mtx_.unlock();
-        return reaped;
+        return res;
     }
 
     // ========================================================================
@@ -1231,7 +1292,7 @@ public:
         const uint32_t spid  = slot.sender_pid.load(std::memory_order_relaxed);
 
         const bool is_self_echo = (my_instance_id_ != 0ULL && sinst == my_instance_id_);
-        if (is_self_echo || !topic_filter(thash)) {
+        if (is_self_echo) {
             advance_consumer_seq_pinned(h);
             mutation_mtx_.unlock();
             return PopStatusV4::SKIPPED_FILTERED;
@@ -1249,8 +1310,17 @@ public:
             std::memcpy(out_buf + (full_words << 3), &word, tail);
         }
 
+        const uint64_t popped_seq = local_next_seq_;
+        advance_consumer_seq_pinned(h);
+        mutation_mtx_.unlock();
+
+        // P0-6: Invoke user topic_filter strictly OUTSIDE mutation_mtx_
+        if (safe_len == 0u || !topic_filter(thash)) {
+            out_len = 0u;
+            return PopStatusV4::SKIPPED_FILTERED;
+        }
         if (out_meta) {
-            out_meta->seq                = local_next_seq_;
+            out_meta->seq                = popped_seq;
             out_meta->topic_hash         = thash;
             out_meta->sender_instance_id = sinst;
             out_meta->source_event_seq   = seseq;
@@ -1260,9 +1330,7 @@ public:
             out_meta->sender_pid         = spid;
         }
         out_len = safe_len;
-        advance_consumer_seq_pinned(h);
-        mutation_mtx_.unlock();
-        return (safe_len > 0u) ? PopStatusV4::OK : PopStatusV4::SKIPPED_FILTERED;
+        return PopStatusV4::OK;
     }
 
     void publish_read_cursor() noexcept {
@@ -1363,32 +1431,55 @@ public:
     }
 #endif
 
-    // Diagnostics / Accessors
-    bool     is_attached() const noexcept { return shm_.raw() != nullptr; }
-    bool     is_poisoned() const noexcept {
+    // Diagnostics / Accessors (P0-6: all SHM reads protected by GatePin)
+    bool     is_attached() const noexcept {
+        return shm_.raw() != nullptr && (gate_state_.load(std::memory_order_acquire) & kRetiringBit) == 0ULL;
+    }
+    bool     is_poisoned() noexcept {
+        GatePin pin(this);
+        if (!pin) return true;
         const auto* h = header_raw();
         return !h || is_poisoned_unlocked(h);
     }
     int32_t  my_slot_index() const noexcept { return my_slot_idx_; }
     uint32_t my_slot_gen() const noexcept { return my_slot_gen_; }
     uint64_t my_sleep_ticket() const noexcept { return my_sleep_ticket_; }
-    uint64_t current_write_seq() const noexcept {
+    uint32_t ring_id() const noexcept { return cfg_.ring_id; }
+    uint64_t current_write_seq() noexcept {
+        GatePin pin(this);
+        if (!pin) return 0ULL;
         const auto* h = header_raw();
         return h ? h->write_seq.load(std::memory_order_seq_cst) : 0ULL;
     }
-    uint64_t membership_epoch() const noexcept {
+    uint64_t membership_epoch() noexcept {
+        GatePin pin(this);
+        if (!pin) return 0ULL;
         const auto* h = header_raw();
         return h ? h->membership_epoch.load(std::memory_order_seq_cst) : 0ULL;
     }
-    uint64_t recovery_uncommitted_aborts() const noexcept {
+    uint64_t recovery_uncommitted_aborts() noexcept {
+        GatePin pin(this);
+        if (!pin) return 0ULL;
         const auto* h = header_raw();
         return h ? h->recovery_uncommitted_aborts.load(std::memory_order_acquire) : 0ULL;
     }
-    uint64_t owner_dead_observed() const noexcept {
+    uint64_t owner_dead_observed() noexcept {
+        GatePin pin(this);
+        if (!pin) return 0ULL;
         const auto* h = header_raw();
         return h ? h->owner_dead_observed.load(std::memory_order_acquire) : 0ULL;
     }
-    MpmcRingHeaderV4* header() const noexcept { return header_raw(); }
+#ifdef SHM4_ENABLE_TEST_HOOKS
+    MpmcRingHeaderV4* test_header() const noexcept { return header_raw(); }
+    bool test_hold_mutation_lock_for_ms(uint32_t ms) noexcept {
+        GatePin pin(this);
+        if (!pin) return false;
+        if (acquire_mutation_lock_ms(500u) != RobustLockResultV4::ACQUIRED) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        mutation_mtx_.unlock();
+        return true;
+    }
+#endif
 
 private:
     static constexpr uint64_t kRetiringBit = 1ULL << 63;

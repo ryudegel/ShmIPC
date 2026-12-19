@@ -1,6 +1,13 @@
 #pragma once
 
 #include "ShmRingV4.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef _WIN32
@@ -11,86 +18,235 @@
 namespace shm_ipc_v4 {
 
 constexpr uint32_t PEER_REG_V4_MAGIC   = 0x50524534u; // "PRE4"
-constexpr uint32_t PEER_REG_V4_VERSION = 4u;
+constexpr uint32_t PEER_REG_V4_VERSION = 5u;          // v5: DEAD_PENDING_REAP + fail-closed journal
 constexpr uint32_t MAX_PEERS_V4        = 128u;
 
 enum class PeerStateV4 : uint32_t {
-    EMPTY   = 0u,
-    ALIVE   = 1u,
-    STALE   = 2u,
-    DEAD    = 3u,
-    UNKNOWN = 4u
+    EMPTY             = 0u,
+    ALIVE             = 1u,
+    STALE             = 2u,
+    DEAD_PENDING_REAP = 3u,
+    DEAD_REAPED       = 4u,
+    UNKNOWN           = 5u
+};
+
+enum class RegStateV4 : uint32_t {
+    UNINIT   = 0u,
+    READY    = 1u,
+    POISONED = 2u
 };
 
 struct alignas(64) PeerRecordV4 {
     std::atomic<uint64_t> instance_id;
+    std::atomic<uint64_t> registration_generation;
     std::atomic<uint32_t> pid;
     std::atomic<uint32_t> data_udp_port;
     std::atomic<uint32_t> doorbell_udp_port;
-    std::atomic<uint32_t> state;          // PeerStateV4
+    std::atomic<uint32_t> state; // PeerStateV4
     std::atomic<uint64_t> start_time_ns;
     std::atomic<uint64_t> last_heartbeat_ns;
-    uint8_t               pad[24];
+    uint8_t               pad[16];
 };
 static_assert(sizeof(PeerRecordV4) == 64u, "PeerRecordV4 must be 64B");
+
+struct alignas(64) CentralRegJournalV4 {
+    std::atomic<uint64_t> tx_state; // TxStateV4
+    std::atomic<int32_t>  tx_slot;
+    std::atomic<uint32_t> tx_op;    // 1=REGISTER, 2=MARK_PENDING, 3=FINALIZE, 4=MARK_UNKNOWN
+    std::atomic<uint64_t> target_instance_id;
+    std::atomic<uint64_t> target_reg_version;
+    uint8_t               pad[32];
+};
+static_assert(sizeof(CentralRegJournalV4) == 64u, "CentralRegJournalV4 must be 64B");
 
 struct alignas(64) PeerRegistryRegionV4 {
     std::atomic<uint32_t> magic;
     uint32_t              version;
-    std::atomic<uint32_t> init_state;     // InitStateV4
+    std::atomic<uint32_t> init_state; // InitStateV4
+    std::atomic<uint32_t> reg_state;  // RegStateV4
     uint32_t              max_peers;
+    uint32_t              abi_flags;
     std::atomic<uint64_t> host_epoch;
     std::atomic<uint64_t> next_instance_id;
     std::atomic<uint64_t> registry_version;
-    uint8_t               pad_hdr[24];
+    uint8_t               pad_hdr[16];
 
+    CentralRegJournalV4   journal;
     PaddedMutexSlotV4     posix_mtx;
     PeerRecordV4          peers[MAX_PEERS_V4];
 };
 
-// OS-level kernel exit check (never called from Publisher hot path; Host Watchdog only)
 enum class OsProcessStatusV4 : uint32_t {
     ALIVE   = 0u,
     DEAD    = 1u,
     UNKNOWN = 2u
 };
 
-inline OsProcessStatusV4 check_os_process_status_v4(uint32_t pid) noexcept {
-    if (pid == 0u) return OsProcessStatusV4::DEAD;
+// Host-local OS process identity handle (never stored in SHM!)
+struct LocalOsProcessIdentityV4 {
+    uint32_t pid              = 0u;
+    uint64_t os_start_time    = 0ULL; // Windows FILETIME creation time or Linux /proc/<pid>/stat starttime
+#ifdef _WIN32
+    HANDLE   proc_handle      = nullptr;
+#else
+    int      pidfd            = -1;
+#endif
+
+    void close() noexcept {
+#ifdef _WIN32
+        if (proc_handle) {
+            ::CloseHandle(proc_handle);
+            proc_handle = nullptr;
+        }
+#else
+        if (pidfd >= 0) {
+            ::close(pidfd);
+            pidfd = -1;
+        }
+#endif
+    }
+};
+
+#ifndef _WIN32
+inline bool read_linux_proc_starttime(uint32_t pid, uint64_t& out_start) noexcept {
+    char path[64] {};
+    std::snprintf(path, sizeof(path), "/proc/%u/stat", pid);
+    FILE* fp = std::fopen(path, "r");
+    if (!fp) return false;
+    char buf[1024] {};
+    const size_t n = std::fread(buf, 1u, sizeof(buf) - 1u, fp);
+    std::fclose(fp);
+    if (n == 0u) return false;
+    buf[n] = '\0';
+    // Field 2 is (comm) which may contain spaces; find last ')'
+    const char* rparen = std::strrchr(buf, ')');
+    if (!rparen) return false;
+    // Field 3 starts after ") "; starttime is field 22 (20th field after rparen)
+    const char* p = rparen + 1;
+    int field = 3;
+    while (*p) {
+        while (*p == ' ') ++p;
+        if (!*p) break;
+        if (field == 22) {
+            unsigned long long val = 0ULL;
+            if (std::sscanf(p, "%llu", &val) == 1) {
+                out_start = static_cast<uint64_t>(val);
+                return true;
+            }
+            return false;
+        }
+        while (*p && *p != ' ') ++p;
+        ++field;
+    }
+    return false;
+}
+#endif
+
+inline LocalOsProcessIdentityV4 capture_os_process_identity_v4(uint32_t pid) noexcept {
+    LocalOsProcessIdentityV4 id {};
+    id.pid = pid;
+    if (pid == 0u) return id;
 #ifdef _WIN32
     HANDLE h = ::OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) {
-        const DWORD err = ::GetLastError();
-        if (err == ERROR_ACCESS_DENIED) return OsProcessStatusV4::UNKNOWN;
-        return OsProcessStatusV4::DEAD;
+    if (h) {
+        id.proc_handle = h;
+        FILETIME ct {}, et {}, kt {}, ut {};
+        if (::GetProcessTimes(h, &ct, &et, &kt, &ut)) {
+            id.os_start_time = (static_cast<uint64_t>(ct.dwHighDateTime) << 32) | ct.dwLowDateTime;
+        }
     }
-    const DWORD rc = ::WaitForSingleObject(h, 0);
-    ::CloseHandle(h);
-    if (rc == WAIT_OBJECT_0) return OsProcessStatusV4::DEAD;
-    if (rc == WAIT_TIMEOUT) return OsProcessStatusV4::ALIVE;
-    return OsProcessStatusV4::UNKNOWN;
 #else
 #if defined(__linux__) && defined(__NR_pidfd_open)
     const int pfd = static_cast<int>(::syscall(__NR_pidfd_open, static_cast<pid_t>(pid), 0u));
     if (pfd >= 0) {
+        id.pidfd = pfd;
+    }
+#endif
+    uint64_t st = 0ULL;
+    if (read_linux_proc_starttime(pid, st)) {
+        id.os_start_time = st;
+    }
+#endif
+    return id;
+}
+
+inline OsProcessStatusV4 inspect_os_process_identity_v4(const LocalOsProcessIdentityV4& id) noexcept {
+    if (id.pid == 0u) return OsProcessStatusV4::DEAD;
+#ifdef _WIN32
+    if (id.proc_handle) {
+        const DWORD rc = ::WaitForSingleObject(id.proc_handle, 0);
+        if (rc == WAIT_OBJECT_0) return OsProcessStatusV4::DEAD;
+        if (rc == WAIT_TIMEOUT) return OsProcessStatusV4::ALIVE;
+        return OsProcessStatusV4::UNKNOWN;
+    }
+    // Handle was not captured at registration -> do NOT guess DEAD on permission errors
+    HANDLE h = ::OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id.pid);
+    if (!h) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_ACCESS_DENIED) return OsProcessStatusV4::UNKNOWN;
+        return OsProcessStatusV4::UNKNOWN; // Without creation-time identity, stay conservative
+    }
+    FILETIME ct {}, et {}, kt {}, ut {};
+    uint64_t cur_start = 0ULL;
+    const bool got_time = ::GetProcessTimes(h, &ct, &et, &kt, &ut) != 0;
+    if (got_time) cur_start = (static_cast<uint64_t>(ct.dwHighDateTime) << 32) | ct.dwLowDateTime;
+    const DWORD rc = ::WaitForSingleObject(h, 0);
+    ::CloseHandle(h);
+    if (id.os_start_time != 0ULL && got_time && cur_start != id.os_start_time) {
+        return OsProcessStatusV4::DEAD; // PID reused by a newer process -> original is DEAD
+    }
+    if (rc == WAIT_OBJECT_0) return OsProcessStatusV4::DEAD;
+    if (rc == WAIT_TIMEOUT) return OsProcessStatusV4::ALIVE;
+    return OsProcessStatusV4::UNKNOWN;
+#else
+    if (id.pidfd >= 0) {
         struct pollfd p {};
-        p.fd = pfd;
+        p.fd = id.pidfd;
         p.events = POLLIN;
         const int prc = ::poll(&p, 1, 0);
-        ::close(pfd);
         if (prc > 0 && (p.revents & POLLIN) != 0) return OsProcessStatusV4::DEAD;
         if (prc == 0) return OsProcessStatusV4::ALIVE;
         return OsProcessStatusV4::UNKNOWN;
     }
-    if (errno == ESRCH) return OsProcessStatusV4::DEAD;
-    if (errno == EPERM || errno == EACCES) return OsProcessStatusV4::UNKNOWN;
-#endif
-    if (::kill(static_cast<pid_t>(pid), 0) == 0) return OsProcessStatusV4::ALIVE;
-    if (errno == ESRCH) return OsProcessStatusV4::DEAD;
-    if (errno == EPERM) return OsProcessStatusV4::UNKNOWN;
+    if (id.os_start_time != 0ULL) {
+        uint64_t cur_start = 0ULL;
+        if (!read_linux_proc_starttime(id.pid, cur_start)) {
+            if (::kill(static_cast<pid_t>(id.pid), 0) != 0 && errno == ESRCH) {
+                return OsProcessStatusV4::DEAD;
+            }
+            return OsProcessStatusV4::UNKNOWN;
+        }
+        if (cur_start != id.os_start_time) {
+            return OsProcessStatusV4::DEAD; // PID reused -> original instance is DEAD
+        }
+        return OsProcessStatusV4::ALIVE;
+    }
     return OsProcessStatusV4::UNKNOWN;
 #endif
 }
+
+struct RegisteredPeerSnapshotV4 {
+    uint64_t    host_epoch              = 0ULL;
+    uint64_t    instance_id             = 0ULL;
+    uint64_t    registration_generation = 0ULL;
+    uint32_t    pid                     = 0u;
+    PeerStateV4 state                   = PeerStateV4::EMPTY;
+};
+
+struct WatchdogStatsV4 {
+    uint64_t dead_detected          = 0ULL;
+    uint64_t unknown_count          = 0ULL;
+    uint64_t reap_attempts          = 0ULL;
+    uint64_t reap_ok                = 0ULL;
+    uint64_t reap_already_absent    = 0ULL;
+    uint64_t reap_retry_busy        = 0ULL;
+    uint64_t reap_identity_mismatch = 0ULL;
+    uint64_t pending_reap_count     = 0ULL;
+};
+
+// ============================================================================
+// PeerRegistryV4: Central SHM Registry with Fail-Closed Recovery & DEAD_PENDING_REAP
+// ============================================================================
 
 class PeerRegistryV4 final {
 public:
@@ -104,7 +260,8 @@ public:
         return "shm_mpmc_v4_reg_d" + std::to_string(domain_id);
     }
 
-    static void unlink_if_needed(int domain_id) noexcept {
+    // Separate explicit administrative cleanup (P0-5: never invoked silently by create_as_host)
+    static void admin_unlink_stale(int domain_id) noexcept {
 #ifndef _WIN32
         ::shm_unlink(("/" + make_reg_name(domain_id)).c_str());
 #else
@@ -112,9 +269,8 @@ public:
 #endif
     }
 
-    bool create_as_host(int domain_id, uint64_t host_epoch, bool use_global = false, bool unlink_stale = false) noexcept {
+    bool create_as_host(int domain_id, uint64_t host_epoch, bool use_global = false) noexcept {
         close();
-        if (unlink_stale) unlink_if_needed(domain_id);
         const std::string base = make_reg_name(domain_id);
         const size_t total = sizeof(PeerRegistryRegionV4);
 #ifdef _WIN32
@@ -128,18 +284,21 @@ public:
         (void)use_global;
         fd_ = ::shm_open(("/" + base).c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
         if (fd_ < 0) return false;
-        if (::ftruncate(fd_, static_cast<off_t>(total)) != 0) { close(); unlink_if_needed(domain_id); return false; }
+        if (::ftruncate(fd_, static_cast<off_t>(total)) != 0) { close(); admin_unlink_stale(domain_id); return false; }
         void* p = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
-        if (p == MAP_FAILED) { close(); unlink_if_needed(domain_id); return false; }
+        if (p == MAP_FAILED) { close(); admin_unlink_stale(domain_id); return false; }
         region_ = static_cast<PeerRegistryRegionV4*>(p);
 #endif
         std::memset(static_cast<void*>(region_), 0, total);
         region_->init_state.store(static_cast<uint32_t>(InitStateV4::INITIALIZING), std::memory_order_release);
+        region_->reg_state.store(static_cast<uint32_t>(RegStateV4::UNINIT), std::memory_order_relaxed);
         region_->version   = PEER_REG_V4_VERSION;
         region_->max_peers = MAX_PEERS_V4;
+        region_->abi_flags = compute_abi_flags_v4();
         region_->host_epoch.store(host_epoch, std::memory_order_relaxed);
         region_->next_instance_id.store(1ULL, std::memory_order_relaxed);
         region_->registry_version.store(1ULL, std::memory_order_relaxed);
+        region_->journal.tx_state.store(static_cast<uint64_t>(TxStateV4::TX_IDLE), std::memory_order_relaxed);
 
 #ifdef _WIN32
         if (!mtx_.init_named("shm_mpmc_v4_regmtx_d" + std::to_string(domain_id), use_global)) { close(); return false; }
@@ -147,11 +306,12 @@ public:
         if (!mtx_.init_posix(&region_->posix_mtx, true)) { close(); return false; }
 #endif
         region_->magic.store(PEER_REG_V4_MAGIC, std::memory_order_release);
+        region_->reg_state.store(static_cast<uint32_t>(RegStateV4::READY), std::memory_order_release);
         region_->init_state.store(static_cast<uint32_t>(InitStateV4::READY), std::memory_order_release);
         return true;
     }
 
-    bool attach_as_peer(int domain_id, bool use_global = false) noexcept {
+    bool attach_as_peer(int domain_id, bool use_global = false, uint64_t expected_host_epoch = 0ULL) noexcept {
         close();
         const std::string base = make_reg_name(domain_id);
         const size_t total = sizeof(PeerRegistryRegionV4);
@@ -177,8 +337,11 @@ public:
         region_ = static_cast<PeerRegistryRegionV4*>(p);
 #endif
         if (region_->init_state.load(std::memory_order_acquire) != static_cast<uint32_t>(InitStateV4::READY) ||
+            region_->reg_state.load(std::memory_order_acquire) != static_cast<uint32_t>(RegStateV4::READY) ||
             region_->magic.load(std::memory_order_acquire) != PEER_REG_V4_MAGIC ||
-            region_->version != PEER_REG_V4_VERSION) {
+            region_->version != PEER_REG_V4_VERSION ||
+            region_->abi_flags != compute_abi_flags_v4() ||
+            (expected_host_epoch != 0ULL && region_->host_epoch.load(std::memory_order_acquire) != expected_host_epoch)) {
             close();
             return false;
         }
@@ -190,18 +353,17 @@ public:
         return true;
     }
 
-    // Issue a unique 64-bit instance_id and register peer
-    uint64_t register_peer(uint32_t pid, uint16_t data_port, uint16_t doorbell_port) noexcept {
-        if (!region_) return 0ULL;
-        const auto lr = mtx_.lock_ms(2000u);
-        if (lr == RobustLockResultV4::RECOVERED_DIRTY) mtx_.mark_consistent();
-        else if (lr != RobustLockResultV4::ACQUIRED) return 0ULL;
+    uint64_t register_peer(uint32_t pid, uint16_t data_port, uint16_t doorbell_port,
+                           uint64_t* out_reg_gen = nullptr) noexcept {
+        if (!region_ || is_poisoned()) return 0ULL;
+        if (!acquire_reg_lock(2000u)) return 0ULL;
 
         int32_t slot = -1;
         for (uint32_t i = 0u; i < MAX_PEERS_V4; ++i) {
             const uint32_t st = region_->peers[i].state.load(std::memory_order_acquire);
+            // P0-2: Only EMPTY or DEAD_REAPED slots are reusable (NEVER DEAD_PENDING_REAP!)
             if (st == static_cast<uint32_t>(PeerStateV4::EMPTY) ||
-                st == static_cast<uint32_t>(PeerStateV4::DEAD)) {
+                st == static_cast<uint32_t>(PeerStateV4::DEAD_REAPED)) {
                 slot = static_cast<int32_t>(i);
                 break;
             }
@@ -212,7 +374,12 @@ public:
         }
 
         const uint64_t inst_id = region_->next_instance_id.fetch_add(1ULL, std::memory_order_relaxed);
+        const uint64_t target_ver = region_->registry_version.load(std::memory_order_relaxed) + 1ULL;
         auto& rec = region_->peers[slot];
+        const uint64_t new_gen = rec.registration_generation.load(std::memory_order_relaxed) + 1ULL;
+
+        open_journal(slot, 1u, inst_id, target_ver);
+        rec.registration_generation.store(new_gen, std::memory_order_relaxed);
         rec.instance_id.store(inst_id, std::memory_order_relaxed);
         rec.pid.store(pid, std::memory_order_relaxed);
         rec.data_udp_port.store(data_port, std::memory_order_relaxed);
@@ -220,46 +387,137 @@ public:
         rec.start_time_ns.store(steady_now_ns_v4(), std::memory_order_relaxed);
         rec.last_heartbeat_ns.store(steady_now_ns_v4(), std::memory_order_relaxed);
         rec.state.store(static_cast<uint32_t>(PeerStateV4::ALIVE), std::memory_order_release);
-        region_->registry_version.fetch_add(1ULL, std::memory_order_seq_cst);
+        region_->registry_version.store(target_ver, std::memory_order_seq_cst);
+        close_journal();
 
+        if (out_reg_gen) *out_reg_gen = new_gen;
         mtx_.unlock();
         return inst_id;
     }
 
-    // Host Watchdog sweep: returns list of newly confirmed DEAD instance_ids
-    std::vector<uint64_t> sweep_dead_peers() noexcept {
-        std::vector<uint64_t> dead_ids;
-        if (!region_) return dead_ids;
+    // Snapshot all active/unknown/pending peers WITHOUT holding lock during OS checks
+    std::vector<RegisteredPeerSnapshotV4> snapshot_peers() noexcept {
+        std::vector<RegisteredPeerSnapshotV4> out;
+        if (!region_ || is_poisoned()) return out;
+        if (!acquire_reg_lock(2000u)) return out;
 
-        const auto lr = mtx_.lock_ms(2000u);
-        if (lr == RobustLockResultV4::RECOVERED_DIRTY) mtx_.mark_consistent();
-        else if (lr != RobustLockResultV4::ACQUIRED) return dead_ids;
-
+        const uint64_t ep = region_->host_epoch.load(std::memory_order_acquire);
         for (uint32_t i = 0u; i < MAX_PEERS_V4; ++i) {
-            auto& rec = region_->peers[i];
-            const uint32_t st = rec.state.load(std::memory_order_acquire);
-            if (st != static_cast<uint32_t>(PeerStateV4::ALIVE) &&
-                st != static_cast<uint32_t>(PeerStateV4::STALE)) {
-                continue;
-            }
-            const uint32_t pid = rec.pid.load(std::memory_order_relaxed);
-            const auto os_st = check_os_process_status_v4(pid);
-            if (os_st == OsProcessStatusV4::DEAD) {
-                const uint64_t iid = rec.instance_id.load(std::memory_order_relaxed);
-                rec.state.store(static_cast<uint32_t>(PeerStateV4::DEAD), std::memory_order_release);
-                region_->registry_version.fetch_add(1ULL, std::memory_order_seq_cst);
-                dead_ids.push_back(iid);
-            } else if (os_st == OsProcessStatusV4::UNKNOWN) {
-                rec.state.store(static_cast<uint32_t>(PeerStateV4::UNKNOWN), std::memory_order_release);
+            const auto& rec = region_->peers[i];
+            const auto st = static_cast<PeerStateV4>(rec.state.load(std::memory_order_acquire));
+            if (st == PeerStateV4::EMPTY || st == PeerStateV4::DEAD_REAPED) continue;
+            RegisteredPeerSnapshotV4 snap {};
+            snap.host_epoch              = ep;
+            snap.instance_id             = rec.instance_id.load(std::memory_order_relaxed);
+            snap.registration_generation = rec.registration_generation.load(std::memory_order_relaxed);
+            snap.pid                     = rec.pid.load(std::memory_order_relaxed);
+            snap.state                   = st;
+            out.push_back(snap);
+        }
+        mtx_.unlock();
+        return out;
+    }
+
+    // P0-2 / P0-3: Transition ALIVE/STALE/UNKNOWN -> DEAD_PENDING_REAP & issue verified DeadPeerProofV4
+    bool mark_dead_pending_reap(const RegisteredPeerSnapshotV4& snap, DeadPeerProofV4& out_proof) noexcept {
+        if (!region_ || is_poisoned()) return false;
+        if (!acquire_reg_lock(2000u)) return false;
+
+        bool ok = false;
+        if (region_->host_epoch.load(std::memory_order_acquire) == snap.host_epoch) {
+            for (uint32_t i = 0u; i < MAX_PEERS_V4; ++i) {
+                auto& rec = region_->peers[i];
+                if (rec.instance_id.load(std::memory_order_relaxed) != snap.instance_id ||
+                    rec.registration_generation.load(std::memory_order_relaxed) != snap.registration_generation) {
+                    continue;
+                }
+                const auto st = static_cast<PeerStateV4>(rec.state.load(std::memory_order_acquire));
+                if (st == PeerStateV4::ALIVE || st == PeerStateV4::STALE ||
+                    st == PeerStateV4::UNKNOWN || st == PeerStateV4::DEAD_PENDING_REAP) {
+                    const uint64_t target_ver = region_->registry_version.load(std::memory_order_relaxed) + 1ULL;
+                    open_journal(static_cast<int32_t>(i), 2u, snap.instance_id, target_ver);
+                    rec.state.store(static_cast<uint32_t>(PeerStateV4::DEAD_PENDING_REAP), std::memory_order_release);
+                    region_->registry_version.store(target_ver, std::memory_order_seq_cst);
+                    close_journal();
+                    out_proof = DeadPeerProofV4(snap.host_epoch, snap.instance_id, snap.pid, snap.registration_generation);
+                    ok = true;
+                }
+                break;
             }
         }
-
         mtx_.unlock();
-        return dead_ids;
+        return ok;
+    }
+
+    bool mark_unknown_if_matches(const RegisteredPeerSnapshotV4& snap) noexcept {
+        if (!region_ || is_poisoned()) return false;
+        if (!acquire_reg_lock(2000u)) return false;
+        bool ok = false;
+        for (uint32_t i = 0u; i < MAX_PEERS_V4; ++i) {
+            auto& rec = region_->peers[i];
+            if (rec.instance_id.load(std::memory_order_relaxed) == snap.instance_id &&
+                rec.registration_generation.load(std::memory_order_relaxed) == snap.registration_generation) {
+                const auto st = static_cast<PeerStateV4>(rec.state.load(std::memory_order_acquire));
+                if (st == PeerStateV4::ALIVE || st == PeerStateV4::STALE) {
+                    rec.state.store(static_cast<uint32_t>(PeerStateV4::UNKNOWN), std::memory_order_release);
+                }
+                ok = true;
+                break;
+            }
+        }
+        mtx_.unlock();
+        return ok;
+    }
+
+    // P0-2 / P0-4: Finalize DEAD_PENDING_REAP -> DEAD_REAPED ONLY after all rings are reaped
+    bool finalize_reaped(const DeadPeerProofV4& proof) noexcept {
+        if (!region_ || is_poisoned() || !proof.is_verified()) return false;
+        if (!acquire_reg_lock(2000u)) return false;
+
+        bool ok = false;
+        if (region_->host_epoch.load(std::memory_order_acquire) == proof.host_epoch()) {
+            for (uint32_t i = 0u; i < MAX_PEERS_V4; ++i) {
+                auto& rec = region_->peers[i];
+                if (rec.instance_id.load(std::memory_order_relaxed) != proof.instance_id() ||
+                    rec.registration_generation.load(std::memory_order_relaxed) != proof.registration_generation()) {
+                    continue;
+                }
+                if (static_cast<PeerStateV4>(rec.state.load(std::memory_order_acquire)) == PeerStateV4::DEAD_PENDING_REAP) {
+                    const uint64_t target_ver = region_->registry_version.load(std::memory_order_relaxed) + 1ULL;
+                    open_journal(static_cast<int32_t>(i), 3u, proof.instance_id(), target_ver);
+                    rec.state.store(static_cast<uint32_t>(PeerStateV4::DEAD_REAPED), std::memory_order_release);
+                    region_->registry_version.store(target_ver, std::memory_order_seq_cst);
+                    close_journal();
+                    ok = true;
+                }
+                break;
+            }
+        }
+        mtx_.unlock();
+        return ok;
+    }
+
+    PeerStateV4 get_peer_state(uint64_t instance_id) noexcept {
+        if (!region_ || is_poisoned()) return PeerStateV4::EMPTY;
+        if (!acquire_reg_lock(2000u)) return PeerStateV4::EMPTY;
+        PeerStateV4 st = PeerStateV4::EMPTY;
+        for (uint32_t i = 0u; i < MAX_PEERS_V4; ++i) {
+            if (region_->peers[i].instance_id.load(std::memory_order_relaxed) == instance_id) {
+                st = static_cast<PeerStateV4>(region_->peers[i].state.load(std::memory_order_acquire));
+                break;
+            }
+        }
+        mtx_.unlock();
+        return st;
     }
 
     uint64_t host_epoch() const noexcept {
         return region_ ? region_->host_epoch.load(std::memory_order_acquire) : 0ULL;
+    }
+
+    bool is_poisoned() const noexcept {
+        return !region_ ||
+               region_->reg_state.load(std::memory_order_acquire) == static_cast<uint32_t>(RegStateV4::POISONED);
     }
 
     void close() noexcept {
@@ -274,6 +532,39 @@ public:
     }
 
 private:
+    void open_journal(int32_t slot, uint32_t op, uint64_t inst_id, uint64_t target_ver) noexcept {
+        region_->journal.tx_slot.store(slot, std::memory_order_relaxed);
+        region_->journal.tx_op.store(op, std::memory_order_relaxed);
+        region_->journal.target_instance_id.store(inst_id, std::memory_order_relaxed);
+        region_->journal.target_reg_version.store(target_ver, std::memory_order_relaxed);
+        region_->journal.tx_state.store(static_cast<uint64_t>(TxStateV4::TX_IN_PROGRESS), std::memory_order_release);
+    }
+
+    void close_journal() noexcept {
+        region_->journal.tx_state.store(static_cast<uint64_t>(TxStateV4::TX_IDLE), std::memory_order_release);
+    }
+
+    // P0-5: Fail-closed owner-death recovery (never blindly mark_consistent)
+    bool acquire_reg_lock(uint32_t timeout_ms) noexcept {
+        const auto lr = mtx_.lock_ms(timeout_ms);
+        if (lr == RobustLockResultV4::ACQUIRED) {
+            if (is_poisoned()) { mtx_.unlock(); return false; }
+            return true;
+        }
+        if (lr == RobustLockResultV4::RECOVERED_DIRTY) {
+            const uint64_t tx_st = region_->journal.tx_state.load(std::memory_order_acquire);
+            if (tx_st == static_cast<uint64_t>(TxStateV4::TX_IDLE) && !is_poisoned()) {
+                if (mtx_.mark_consistent()) return true;
+            }
+            // Any mid-mutation crash in central registry -> fail-closed POISONED
+            region_->reg_state.store(static_cast<uint32_t>(RegStateV4::POISONED), std::memory_order_seq_cst);
+            region_->init_state.store(static_cast<uint32_t>(InitStateV4::POISONED), std::memory_order_seq_cst);
+            mtx_.unlock_poisoned();
+            return false;
+        }
+        return false;
+    }
+
 #ifdef _WIN32
     HANDLE hmap_ = nullptr;
 #else
@@ -281,6 +572,208 @@ private:
 #endif
     PeerRegistryRegionV4* region_ = nullptr;
     ShmRobustMutexV4      mtx_;
+};
+
+// ============================================================================
+// HostWatchdogV4: 1-Second Host/Agent Dedicated Process Watchdog & Reaper
+// ============================================================================
+
+class HostWatchdogV4 final {
+public:
+    using ProcessInspectorFn = std::function<OsProcessStatusV4(const LocalOsProcessIdentityV4&, uint64_t instance_id)>;
+
+    explicit HostWatchdogV4(PeerRegistryV4& registry, ProcessInspectorFn custom_inspector = nullptr)
+        : registry_(registry), inspector_(std::move(custom_inspector)) {}
+
+    ~HostWatchdogV4() {
+        std::lock_guard<std::mutex> lk(local_mtx_);
+        for (auto& kv : local_peers_) {
+            kv.second.os_id.close();
+        }
+        local_peers_.clear();
+    }
+
+    HostWatchdogV4(const HostWatchdogV4&) = delete;
+    HostWatchdogV4& operator=(const HostWatchdogV4&) = delete;
+
+    // Register a managed ring channel that the watchdog will reap on peer death
+    void track_ring(ShmRingV4Bus* ring) {
+        if (!ring) return;
+        std::lock_guard<std::mutex> lk(local_mtx_);
+        tracked_rings_[ring->ring_id()] = ring;
+    }
+
+    void untrack_ring(uint32_t ring_id) {
+        std::lock_guard<std::mutex> lk(local_mtx_);
+        tracked_rings_.erase(ring_id);
+    }
+
+    // Register peer in central SHM + capture OS process identity locally (P0-1)
+    uint64_t register_peer(uint32_t pid, uint16_t data_port, uint16_t doorbell_port,
+                           const std::vector<uint32_t>& ring_ids) {
+        uint64_t reg_gen = 0ULL;
+        const uint64_t inst_id = registry_.register_peer(pid, data_port, doorbell_port, &reg_gen);
+        if (inst_id == 0ULL) return 0ULL;
+
+        LocalPeerEntry entry {};
+        entry.instance_id = inst_id;
+        entry.reg_gen     = reg_gen;
+        entry.os_id       = capture_os_process_identity_v4(pid);
+        for (uint32_t rid : ring_ids) entry.pending_rings.insert(rid);
+
+        std::lock_guard<std::mutex> lk(local_mtx_);
+        local_peers_[inst_id] = std::move(entry);
+        return inst_id;
+    }
+
+    // Single non-reentrant 1-second sweep pass (P0-1, P0-2, P0-4)
+    WatchdogStatsV4 sweep_once(uint32_t ring_lock_timeout_ms = 50u) {
+        std::lock_guard<std::mutex> sweep_guard(sweep_mtx_); // Prevent concurrent duplicate sweeps
+
+        // 1) Snapshot registered peers from central SHM (lock released immediately)
+        const auto snapshots = registry_.snapshot_peers();
+
+        // 2) Inspect OS process status OUTSIDE all SHM locks
+        for (const auto& snap : snapshots) {
+            if (snap.state == PeerStateV4::DEAD_PENDING_REAP) continue;
+
+            LocalOsProcessIdentityV4 os_copy {};
+            bool has_local = false;
+            {
+                std::lock_guard<std::mutex> lk(local_mtx_);
+                auto it = local_peers_.find(snap.instance_id);
+                if (it != local_peers_.end()) {
+                    os_copy = it->second.os_id;
+                    has_local = true;
+                }
+            }
+            if (!has_local) os_copy.pid = snap.pid;
+
+            const OsProcessStatusV4 st = inspector_
+                ? inspector_(os_copy, snap.instance_id)
+                : inspect_os_process_identity_v4(os_copy);
+
+            if (st == OsProcessStatusV4::DEAD) {
+                DeadPeerProofV4 proof;
+                if (registry_.mark_dead_pending_reap(snap, proof)) {
+                    ++stats_.dead_detected;
+                    std::lock_guard<std::mutex> lk(local_mtx_);
+                    auto& entry = local_peers_[snap.instance_id];
+                    entry.instance_id = snap.instance_id;
+                    entry.reg_gen     = snap.registration_generation;
+                    entry.proof       = proof;
+                    if (entry.pending_rings.empty()) {
+                        for (const auto& rkv : tracked_rings_) entry.pending_rings.insert(rkv.first);
+                    }
+                }
+            } else if (st == OsProcessStatusV4::UNKNOWN) {
+                ++stats_.unknown_count;
+                (void)registry_.mark_unknown_if_matches(snap);
+            }
+        }
+
+        // 3) Reap all DEAD_PENDING_REAP peers across their participating rings (including retries)
+        std::vector<uint64_t> pending_ids;
+        {
+            std::lock_guard<std::mutex> lk(local_mtx_);
+            for (const auto& kv : local_peers_) {
+                if (kv.second.proof.is_verified()) pending_ids.push_back(kv.first);
+            }
+        }
+
+        uint64_t remaining_pending = 0ULL;
+        for (uint64_t iid : pending_ids) {
+            DeadPeerProofV4 proof;
+            std::vector<std::pair<uint32_t, ShmRingV4Bus*>> targets;
+            {
+                std::lock_guard<std::mutex> lk(local_mtx_);
+                auto it = local_peers_.find(iid);
+                if (it == local_peers_.end() || !it->second.proof.is_verified()) continue;
+                proof = it->second.proof;
+                for (uint32_t rid : it->second.pending_rings) {
+                    auto rit = tracked_rings_.find(rid);
+                    if (rit != tracked_rings_.end() && rit->second != nullptr) {
+                        targets.emplace_back(rid, rit->second);
+                    }
+                }
+            }
+
+            std::vector<uint32_t> completed_rings;
+            bool any_failed_or_busy = false;
+            for (const auto& t : targets) {
+                ++stats_.reap_attempts;
+                const ReapResultV4 rc = t.second->reap_dead_instance(proof, ring_lock_timeout_ms);
+                switch (rc) {
+                case ReapResultV4::Reaped:
+                    ++stats_.reap_ok;
+                    completed_rings.push_back(t.first);
+                    break;
+                case ReapResultV4::AlreadyAbsent:
+                    ++stats_.reap_already_absent;
+                    completed_rings.push_back(t.first);
+                    break;
+                case ReapResultV4::RetryBusy:
+                    ++stats_.reap_retry_busy;
+                    any_failed_or_busy = true;
+                    break;
+                case ReapResultV4::StaleIdentity:
+                    ++stats_.reap_identity_mismatch;
+                    any_failed_or_busy = true;
+                    break;
+                default:
+                    any_failed_or_busy = true;
+                    break;
+                }
+            }
+
+            bool all_done = false;
+            {
+                std::lock_guard<std::mutex> lk(local_mtx_);
+                auto it = local_peers_.find(iid);
+                if (it != local_peers_.end()) {
+                    for (uint32_t rid : completed_rings) it->second.pending_rings.erase(rid);
+                    all_done = (!any_failed_or_busy && it->second.pending_rings.empty());
+                }
+            }
+
+            if (all_done) {
+                if (registry_.finalize_reaped(proof)) {
+                    std::lock_guard<std::mutex> lk(local_mtx_);
+                    auto it = local_peers_.find(iid);
+                    if (it != local_peers_.end()) {
+                        it->second.os_id.close();
+                        local_peers_.erase(it);
+                    }
+                } else {
+                    ++remaining_pending;
+                }
+            } else {
+                ++remaining_pending;
+            }
+        }
+
+        stats_.pending_reap_count = remaining_pending;
+        return stats_;
+    }
+
+    const WatchdogStatsV4& stats() const noexcept { return stats_; }
+
+private:
+    struct LocalPeerEntry {
+        uint64_t                     instance_id = 0ULL;
+        uint64_t                     reg_gen     = 0ULL;
+        LocalOsProcessIdentityV4     os_id {};
+        DeadPeerProofV4              proof {};
+        std::unordered_set<uint32_t> pending_rings;
+    };
+
+    PeerRegistryV4&                                registry_;
+    ProcessInspectorFn                             inspector_;
+    std::mutex                                     sweep_mtx_;
+    std::mutex                                     local_mtx_;
+    std::unordered_map<uint32_t, ShmRingV4Bus*>    tracked_rings_;
+    std::unordered_map<uint64_t, LocalPeerEntry>   local_peers_;
+    WatchdogStatsV4                                stats_ {};
 };
 
 } // namespace shm_ipc_v4

@@ -52,3 +52,16 @@ Before connecting any production topic to `SHM4`, confirm and record:
 | **H5 (All-Path `GatePin` + Single Retire Owner)** | `ShmRingV4.hpp` (`GatePin` on all ops, `retire_claimed_` CAS, `DEFERRED`) | **PASS** (`R17-a, R26-a/b`) | Integrate with `DeferredRetireManager` in Phase 1b |
 | **H7 (No Silent Unlink + `host_epoch` Check)** | `ShmRingV4.hpp` (`admin_unlink_stale` separated, `expected_host_epoch`) | **PASS** (`R14, R27-a`) | Verify on Windows CI Gate |
 | **CI & MSVC `/W4 /WX`** | `ShmRingV4.hpp`, `PeerRegistryV4.hpp`, `.github/workflows/shmipc-ci.yml` | **PASS** (`-Wall -Wextra -Werror`) | Verify green Windows CI run on `safety-fix` branch |
+---
+
+## 5. v2.3 Agent/Host 1-Second Watchdog & P0-1..P0-7 Patch Status
+
+| Item | Code Fix Applied | Linux Verified (`shm4_phase1a_test`) | Windows CI Status |
+| --- | --- | :---: | :---: |
+| **P0-1 (1s Watchdog + OS identity)** | `PeerRegistryV4.hpp` (`HostWatchdogV4`, `capture_os_process_identity_v4`) | **PASS** (`R01-c/d/e/f/h`) | Pending CI run |
+| **P0-2 (`DEAD_PENDING_REAP` + retry)** | `PeerRegistryV4.hpp` (`mark_dead_pending_reap`, `finalize_reaped`) | **PASS** (`R01-e/f`) | Pending CI run |
+| **P0-3 (Verified `DeadPeerProofV4`)** | `ShmRingV4.hpp` (removed default flag, private friend ctor) | **PASS** (`R01-b`) | Pending CI run |
+| **P0-4 (`UNKNOWN` re-check + multi-ring)** | `PeerRegistryV4.hpp` (`sweep_once`) | **PASS** (`R01-d/e`) | Pending CI run |
+| **P0-5 (Central Registry fail-closed)** | `PeerRegistryV4.hpp` (`CentralRegJournalV4`, `RegStateV4::POISONED`, `admin_unlink_stale`) | **PASS** (`R27`) | Pending CI run |
+| **P0-6 (`GatePin` + `topic_filter` outside lock)** | `ShmRingV4.hpp` (`try_pop_filtered`, all accessors pinned) | **PASS** (`BasicIO`, `R17-a/R26`) | Pending CI run |
+| **P0-7 (Cross-platform real crash tests)** | `test/shm4_phase1a_test.cpp` (`fork()` + Windows `--child-crash` `CreateProcessA`) | **PASS** (`6/6` groups) | Pending CI run |

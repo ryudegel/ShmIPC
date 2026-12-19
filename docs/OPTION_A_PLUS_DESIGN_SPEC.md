@@ -1,6 +1,6 @@
 # ShmIPC Option A+ Multi-Ring Architecture Specification (Gate 0a)
 
-- **Revision:** v2.2 (Safety-Fix Edition — Option A Single mutation_mtx, ABI v5)
+- **Revision:** v2.3 (Safety-Fix Edition — Single mutation_mtx + Host 1s Watchdog & Verified Reap)
 - **Date:** 2026-12-19
 - **Baseline:** `ShmIPC` `main` (`f9610b170fc91560e8eeb20b6f16becbdd63c435`, IPC core v3.4)
 - **Scope:** Gate 0a pure-IPC design specification (`SHM4` variable-capacity multi-ring, `PeerRegistry`, `sleep_word` CAS, independent crash journals, `DoorbellDispatcher`, `in_flight_gate` retirement, and 3-way verification plan).
@@ -82,10 +82,9 @@ ExternalReceiver::onReceive() -> Host::receiveMsg() -> SharedStore::upsert() -> 
 
 ### H2 [P0] Independent Writer/Registry Crash Journals, Commit Point & Persistent Poison
 
-#### H2-1. Strict Lock Separation
-* `writer_mtx` protects only `slots[]`, `write_seq`, and `writer_journal`.
-* `registry_mtx` protects only `subs[]` registration/reclamation, `membership_epoch`, and `registry_journal`.
-* **Invariant:** `writer_mtx` and `registry_mtx` are **never nested** in either order.
+#### H2-1. Single Per-Ring `mutation_mtx` (Superseded from v2.1 Two-Lock Split in v2.2/v2.3, ABI v5)
+* A single per-ring robust `mutation_mtx` serializes Writer Commit, Registration/Reap/Detach, STALE protection set transitions, Poison transitions, and Phase 1a conservative slot payload copy in `try_pop_filtered()`.
+* `WriterJournalV4` (64B) and `RegistryJournalV4` (128B) remain independent fields in the 512B header, with at most one transaction `TX_IN_PROGRESS` at any time.
 
 #### H2-2. Single Authoritative Commit Point & Single-Record Journal
 * **`header->write_seq`** (`seq_cst`, initialized to `0`; first message `seq = 1`) is the sole commit point. Consumers never read past `write_seq`.
@@ -293,3 +292,24 @@ This addendum records the mandatory v2.2 design updates addressing all `REMAININ
 5. **H7 — Exclusive Creation (No Silent Unlink) & `host_epoch` Validation:**
    * Default `create_as_host()` never unlinks existing objects (Linux `O_CREAT|O_EXCL`, Windows `ERROR_ALREADY_EXISTS`); administrative cleanup is isolated to `ShmMappingV4::admin_unlink_stale()`.
    * `attach_as_peer()` enforces `expected_host_epoch` in addition to `init_state == READY`, `ring_state == RING_READY`, `version == 5`, `abi_flags`, `xml_config_fingerprint`, and mapped size bounds.
+---
+
+## 5. Revision v2.3 Addendum — Host 1-Second Watchdog & Verified Reclamation (P0-1 to P0-7)
+
+1. **Dedicated 1-Second Host Watchdog (`HostWatchdogV4` in `include/PeerRegistryV4.hpp`):**
+   * Runs OS process inspection **outside** all SHM and central registry locks on a 1,000 ms cadence (non-reentrant `sweep_once()`).
+   * Captures OS process identity at registration time in Host-local memory (Windows `HANDLE` + `GetProcessTimes` creation time; Linux `pidfd_open` + `/proc/<pid>/stat` start time), defending against PID reuse (`R01-c`).
+2. **Explicit `DEAD_PENDING_REAP` Lifecycle & Multi-Ring Retry (`PeerRegistryV4`):**
+   * `PeerStateV4` transitions: `ALIVE / STALE / UNKNOWN -> DEAD_PENDING_REAP -> DEAD_REAPED`.
+   * `UNKNOWN` peers are never reaped and are always re-inspected on subsequent sweeps (`R01-d`).
+   * `DEAD_PENDING_REAP` blocks registry slot reuse until **all** participating rings return `ReapResultV4::Reaped` or `AlreadyAbsent`; `RetryBusy` retains the ring in the pending set for the next cycle (`R01-e`, `R01-f`).
+   * Live `STALE` peers are isolated from Backpressure only and are never physically reaped (`R01-h`).
+3. **Verified Death Proof (`DeadPeerProofV4`):**
+   * Removed the default `REG_PROOF_DEAD_KERNEL` bypass argument from `ShmRingV4Bus::reap_dead_instance()`.
+   * Only `PeerRegistryV4` / `HostWatchdogV4` can construct a verified `DeadPeerProofV4` after OS death confirmation; unverified proofs return `ReapResultV4::StaleIdentity` (`R01-b`).
+4. **Fail-Closed Central Registry & Exclusive Creation:**
+   * Removed silent `unlink_stale` from `PeerRegistryV4::create_as_host()` (isolated to `admin_unlink_stale()`), enforced `expected_host_epoch` on `attach_as_peer()`, and replaced blind `mark_consistent()` on `RECOVERED_DIRTY` with journal verification / fail-closed `RegStateV4::POISONED`.
+5. **GatePin Coverage & Lock-Free `topic_filter`:**
+   * Protected all SHM diagnostic accessors (`is_poisoned()`, `current_write_seq()`, `membership_epoch()`, `recovery_uncommitted_aborts()`, `owner_dead_observed()`) with `GatePin`, restricted raw `test_header()` to `SHM4_ENABLE_TEST_HOOKS`, and moved user `topic_filter(thash)` strictly outside `mutation_mtx_` in `try_pop_filtered()`.
+6. **Cross-Platform Child-Process Owner-Death Tests (`R21-W`):**
+   * `test/shm4_phase1a_test.cpp` supports `--child-crash` mode via `CreateProcessA` on Windows (and `fork()` on Linux) to exercise real OS `WAIT_ABANDONED` / `EOWNERDEAD` and persistent `RING_POISONED` recovery.
