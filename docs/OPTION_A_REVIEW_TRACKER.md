@@ -39,3 +39,64 @@ Before connecting any production topic to `SHM4`, confirm and record:
 - [ ] **P0-06:** What is the callback latency budget and failure/retry contract of `Host::sendMsg()`?
 - [ ] **P0-10:** Are app-to-app updates sent directly or relayed via the Host, and how is upstream loopback deduplicated?
 - [ ] **P1-06 / P1-07:** Are any 32-bit legacy applications or Windows Session 0 service boundaries present?
+---
+
+## 4. v2.2 Safety-Fix Patch Verification Status
+
+| Item | Code Fix Applied | Linux Verified (`shm4_phase1a_test`) | Remaining / Next |
+| --- | --- | :---: | --- |
+| **H1 (Ticket / `seq_cst` / Retry `t->t+1`)** | `ShmRingV4.hpp` (`seq_cst` direct scan, saturation guard, metadata under `mutation_mtx`) | **PASS** (`R01, R05, R19-a`) | Phase 2 Hint optimization |
+| **H2 (Option A `mutation_mtx` + 128B Idempotent Journal)** | `ShmRingV4.hpp` (ABI v5, `recover_both_journals_unlocked`, `RING_POISONED`) | **PASS** (`R21-a/b/c/d` via real `fork()`/`_Exit(99)` `EOWNERDEAD` & `ENOTRECOVERABLE`) | Add Windows child-process `WAIT_ABANDONED` test |
+| **H3 (Linearized Registration + Conservative Pop)** | `ShmRingV4.hpp` (`register_slot` & `try_pop_filtered` under `mutation_mtx`) | **PASS** (`R23-a/b/c`) | Phase 4 perf comparison vs lock-free reader |
+| **H4 (40B Wire + `dispatcher_mutex`)** | Spec v2.2 updated; disabled in Phase 1a | N/A (Phase 1b/2) | Implement in Phase 1b/2 |
+| **H5 (All-Path `GatePin` + Single Retire Owner)** | `ShmRingV4.hpp` (`GatePin` on all ops, `retire_claimed_` CAS, `DEFERRED`) | **PASS** (`R17-a, R26-a/b`) | Integrate with `DeferredRetireManager` in Phase 1b |
+| **H7 (No Silent Unlink + `host_epoch` Check)** | `ShmRingV4.hpp` (`admin_unlink_stale` separated, `expected_host_epoch`) | **PASS** (`R14, R27-a`) | Verify on Windows CI Gate |
+| **CI & MSVC `/W4 /WX`** | `ShmRingV4.hpp`, `PeerRegistryV4.hpp`, `.github/workflows/shmipc-ci.yml` | **PASS** (`-Wall -Wextra -Werror`) | Verify green Windows CI run on `safety-fix` branch |
+---
+
+## 5. v2.3 Agent/Host 1-Second Watchdog & P0-1..P0-7 Patch Status
+
+| Item | Code Fix Applied | Linux Verified (`shm4_phase1a_test`) | Windows CI Status |
+| --- | --- | :---: | :---: |
+| **P0-1 (1s Watchdog + OS identity)** | `PeerRegistryV4.hpp` (`HostWatchdogV4`, `capture_os_process_identity_v4`) | **PASS** (`R01-c/d/e/f/h`) | Pending CI run |
+| **P0-2 (`DEAD_PENDING_REAP` + retry)** | `PeerRegistryV4.hpp` (`mark_dead_pending_reap`, `finalize_reaped`) | **PASS** (`R01-e/f`) | Pending CI run |
+| **P0-3 (Verified `DeadPeerProofV4`)** | `ShmRingV4.hpp` (removed default flag, private friend ctor) | **PASS** (`R01-b`) | Pending CI run |
+| **P0-4 (`UNKNOWN` re-check + multi-ring)** | `PeerRegistryV4.hpp` (`sweep_once`) | **PASS** (`R01-d/e`) | Pending CI run |
+| **P0-5 (Central Registry fail-closed)** | `PeerRegistryV4.hpp` (`CentralRegJournalV4`, `RegStateV4::POISONED`, `admin_unlink_stale`) | **PASS** (`R27`) | Pending CI run |
+| **P0-6 (`GatePin` + `topic_filter` outside lock)** | `ShmRingV4.hpp` (`try_pop_filtered`, all accessors pinned) | **PASS** (`BasicIO`, `R17-a/R26`) | Pending CI run |
+| **P0-7 (Cross-platform real crash tests)** | `test/shm4_phase1a_test.cpp` (`fork()` + Windows `--child-crash` `CreateProcessA`) | **PASS** (`6/6` groups) | Pending CI run |
+---
+
+## 6. v2.4 Hardening Verification Status (P0-1..P0-6)
+
+| Item | Code Fix Applied | Linux Verified (`shm4_phase1a_test`) | Windows CI Status |
+| --- | --- | :---: | :---: |
+| **P0-1 (Private proof issuance, no mock in prod)** | `PeerRegistryV4.hpp` (`mark_dead_pending_reap_internal` private, `SHM4_ENABLE_TEST_HOOKS` guard) | **PASS** (`R01-b2`) | Pending CI run |
+| **P0-2 (Capture OS identity before ALIVE)** | `PeerRegistryV4.hpp` (`register_peer` pre-check + `sweep_mtx_` serialization) | **PASS** (`R01-c2`) | Pending CI run |
+| **P0-3 (`shared_ptr` ring tracking + safe `stats()`)** | `PeerRegistryV4.hpp` (`tracked_rings_` `shared_ptr`, lock-copied `stats()`) | **PASS** (`R01-d/e/f/g2`) | Pending CI run |
+| **P0-4 (Mandatory `expected_host_epoch` + full restart)** | `ShmRingV4.hpp`, `PeerRegistryV4.hpp` (reject `epoch == 0`) | **PASS** (`R27-restart1/5`) | Pending CI run |
+| **P0-5 (Central Registry real crash + 2-ring real child exit)** | `test/shm4_phase1a_test.cpp` (`R01-a2`, `R21-reg`, Windows exit-code check) | **PASS** (`6/6` groups) | Pending CI run |
+| **P0-6 (`mapped_ready_` in `is_attached()` + v2.4 docs)** | `ShmRingV4.hpp`, `docs/` | **PASS** (`R17-a/R26`) | Pending CI run |
+---
+
+## 7. v2.5 Blocker Resolution Status (F0–F5)
+
+| Blocker | Code Fix Applied | Local Linux (`-D_FORTIFY_SOURCE=2 -Werror`) | Windows CI Status |
+| --- | --- | :---: | :---: |
+| **F0 (GCC `unused-result`)** | `test/shm4_phase1a_test.cpp` (`write_all_fd` / `read_all_fd` with `EINTR`) | **PASS** | Pending CI run |
+| **F1 (Empty `ring_ids` false `DEAD_REAPED`)** | `PeerRegistryV4.hpp` (snapshot all tracked domain rings on exit) | **PASS** (`R01a2_F1_F3`) | Pending CI run |
+| **F2 (`ring_id` replacement false `AlreadyAbsent`)** | `PeerRegistryV4.hpp` (`track_ring` rejects cross-domain/wrong-epoch/duplicate) | **PASS** (`R01_F2_R19a`) | Pending CI run |
+| **F3 (Cleanup-only API without OS scan)** | `PeerRegistryV4.hpp` (`retry_pending_only(timeout, budget)`) | **PASS** (`R01a2_F1_F3`) | Pending CI run |
+| **F4 (`host_epoch=0` create & ALIVE check)** | `ShmRingV4.hpp`, `PeerRegistryV4.hpp` | **PASS** (`R14_R27_F4`) | Pending CI run |
+| **F5 (`LifecycleStateV4` + per-bus TLS depth)** | `ShmRingV4.hpp` (`DETACHED/READY/RETIRING/DEFERRED/FINALIZING`) | **PASS** (`R17a_R26_F5`) | Pending CI run |
+| **Test Restoration + Windows `R01-a2`** | `test/shm4_phase1a_test.cpp` (7/7 groups restored + `--child-two-rings`) | **PASS** (`7/7`) | Pending CI run |
+---
+
+## 8. v2.6-lite Phase 1a Freeze Verification Status
+
+| Item | Code Fix Applied | Local Linux (`-D_FORTIFY_SOURCE=2 -Werror`) | Windows CI Status |
+| --- | --- | :---: | :---: |
+| **P0-1 (Static ring contract, `untrack_ring` test-only)** | `PeerRegistryV4.hpp` (`#ifdef SHM4_ENABLE_TEST_HOOKS`) | **PASS** | Pending CI run |
+| **P0-2 (`INITIALIZING` CAS, default closed gate, self-pin guard, atomic epoch, TLS overflow reject)** | `ShmRingV4.hpp` | **PASS** (`R17a_R26_F5`, `V26Lite`) | Pending CI run |
+| **P0-3 (Elapsed budget, clamped lock wait, round-robin deque, idempotent `notify_confirmed_exit`)** | `PeerRegistryV4.hpp` | **PASS** (`V26Lite`) | Pending CI run |
+| **Docs & Comments (`retry_pending_only`, remove `HostCleanupManagerV4`)** | `docs/OPTION_A_PLUS_DESIGN_SPEC.md`, `PeerRegistryV4.hpp` | **PASS** (`8/8` groups) | Pending CI run |

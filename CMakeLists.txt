@@ -58,3 +58,33 @@ if(WIN32)
 else()
     target_link_libraries(shm4_phase1a_test PRIVATE Threads::Threads rt)
 endif()
+add_executable(shm4_phase1b_test test/shm4_phase1b_test.cpp)
+target_link_libraries(shm4_phase1b_test PRIVATE shm_ipc)
+
+if(SHM_IPC_STRICT_WARNINGS)
+    target_compile_options(shm4_phase1b_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Werror>
+    )
+endif()
+
+if(WIN32)
+    target_link_libraries(shm4_phase1b_test PRIVATE ws2_32 psapi winmm)
+else()
+    target_link_libraries(shm4_phase1b_test PRIVATE Threads::Threads rt)
+endif()
+add_executable(shm4_bench_test test/shm4_bench_test.cpp)
+target_link_libraries(shm4_bench_test PRIVATE shm_ipc)
+
+if(SHM_IPC_STRICT_WARNINGS)
+    target_compile_options(shm4_bench_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Werror>
+    )
+endif()
+
+if(WIN32)
+    target_link_libraries(shm4_bench_test PRIVATE ws2_32 psapi winmm)
+else()
+    target_link_libraries(shm4_bench_test PRIVATE Threads::Threads rt)
+endif()
