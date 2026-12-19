@@ -1,0 +1,70 @@
+name: ShmIPC Windows x64 Test Package
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows x64 Release (static CRT)
+        shell: pwsh
+        run: |
+          cmake -B build-package -A x64 -DSHM_IPC_STRICT_WARNINGS=ON -DSHM_IPC_DISABLE_BOOST=ON -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-package --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path build-package/shm_ring_test.vcxproj -SimpleMatch '<RuntimeLibrary>MultiThreaded</RuntimeLibrary>')) {
+            throw 'Static CRT configuration was not found'
+          }
+      - name: Assemble package with .txt launchers
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package | Out-Null
+          Copy-Item build-package/Release/shm_ring_test.exe package/
+          $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+          python scripts/windows/generate_local_tests.py --output package --bash "$bash"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item scripts/windows/README_KR.md package/
+          $hash = (Get-FileHash package/shm_ring_test.exe -Algorithm SHA256).Hash
+          @("Commit: $env:GITHUB_SHA", "Run: $env:GITHUB_RUN_ID", "Windows x64 Release /MT", "EXE SHA256: $hash") | Set-Content package/BUILD_INFO.txt -Encoding ascii
+          if (Get-ChildItem package -Recurse -File | Where-Object { $_.Extension -in '.bat','.cmd' }) {
+            throw 'Executable batch files must not be in the package'
+          }
+      - name: Smoke test launcher in separate folder
+        shell: pwsh
+        run: |
+          Copy-Item package smoke-package -Recurse
+          Copy-Item smoke-package/run_test.txt smoke-package/run_test.bat
+          Push-Location smoke-package
+          try {
+            & cmd.exe /d /c 'run_test.bat smoke --no-pause'
+            if ($LASTEXITCODE -ne 0) { throw "Launcher failed: $LASTEXITCODE" }
+            $jsonl = Get-ChildItem results -Recurse -Filter perf.jsonl
+            $rows = @(Get-Content $jsonl.FullName | ForEach-Object { $_ | ConvertFrom-Json })
+            if (-not ($rows | Where-Object { $_.test -eq 'bench' -and $_.pass -eq $true })) {
+              throw 'No passing bench PERF_JSON record'
+            }
+          } finally {
+            Pop-Location
+          }
+      - name: Upload Windows test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShmIPC-Windows-x64-${{ github.sha }}
+          path: package/*
+          if-no-files-found: error
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package-smoke-logs
+          path: smoke-package/results/
+          if-no-files-found: ignore
