@@ -1,6 +1,6 @@
 # ShmIPC Option A+ Multi-Ring Architecture Specification (Gate 0a)
 
-- **Revision:** v2.1 (Public Repository Commit Edition — H1–H7 Resolved)
+- **Revision:** v2.2 (Safety-Fix Edition — Option A Single mutation_mtx, ABI v5)
 - **Date:** 2026-12-19
 - **Baseline:** `ShmIPC` `main` (`f9610b170fc91560e8eeb20b6f16becbdd63c435`, IPC core v3.4)
 - **Scope:** Gate 0a pure-IPC design specification (`SHM4` variable-capacity multi-ring, `PeerRegistry`, `sleep_word` CAS, independent crash journals, `DoorbellDispatcher`, `in_flight_gate` retirement, and 3-way verification plan).
@@ -271,3 +271,25 @@ active_slots, fd_count, handle_count, thread_count
 * **Normal Strict Gate:** `(source_instance_id, source_event_seq)` deduplicated `committed_unique == attempted_unique`, `rate_met == true`, membership-boundary active subscribers `loss_admission == 0`, `loss_transport == 0`, `duplicates == 0`, `out_of_order == 0`, `corrupt == 0`, `wrong_slot_reap == 0`. Never mask `failed_other` by shrinking `expected`.
 * **Fault Gate (`R01–R30`):** Expected crash/isolation gaps (`gap_first_seq..gap_last_seq`) are declared upfront and verified against observed counters.
 * **Memory Accounting:** Report Linux `PSS` and Windows `Private Bytes / Working Set / Shared Commit` separately without multiplying shared SHM by process count.
+---
+
+## 4. Revision v2.2 Safety-Fix Addendum (Gate 0a Final Review Resolutions)
+
+This addendum records the mandatory v2.2 design updates addressing all `REMAINING` items from the Gate 0a Final Review (`ShmIPC_Gate0a_Final_Review_and_Fix_Plan.md`):
+
+1. **H2/H3 — Option A Single Per-Ring `mutation_mtx` (ABI v5, `RING_V4_VERSION = 5`):**
+   * Replaces the v2 two-lock split with a single per-ring robust `mutation_mtx` (`CL7` in `MpmcRingHeaderV4`, named `shm_mpmc_v4_mmtx_d{domain}_p{port}` on Windows) serializing Writer Commit, Registration/Reap/Detach, STALE protection set transitions, Poison transitions, and Phase 1a conservative slot payload copy in `try_pop_filtered()`.
+   * Eliminates the H3 counterexample (`R23-a`: 80 commits during `REGISTERING`), eliminates STALE reader payload C++ data races (`R23-c`), and eliminates Poison-vs-Commit races (`R21-d`).
+   * Header size remains **512 B** (`slots_offset = 16,896 B`, 20-ring variable RAM **67.35 MiB** unchanged **[Calculated]**) by reallocating the second mutex slot to expand `RegistryJournalV4` to **128 B** (`old_instance_id`, `target_instance_id`, `target_slot_gen`, `target_ticket`, `target_epoch`, `proof_flags`) for **idempotent target-value recovery** (no `++` during recovery).
+2. **H1 — `seq_cst` Direct Scan, Ticket Saturation & Retry Exhaustion (`t -> t+1`):**
+   * Phase 1a/1b direct scan uses `seq_cst` uniformly for sleep entry CAS, `write_seq` commit/recheck, publisher `sleep_word` observation, and claim CAS.
+   * Wake claims and peer metadata snapshots (`instance_id`, `slot_gen`, `doorbell_port`) are collected inside `mutation_mtx`; non-blocking UDP sends execute strictly after unlock.
+   * Retry exhaustion advances the ticket (`CAS(waking(t), sleeping(t+1), seq_cst)`). Explicit saturation guards (`MAX_SLEEP_TICKET_V4 = 2^60`, `MAX_SLOT_GEN_V4 = 0xFFFFFF00`) reject wrap before overflow. Hint bitmap (`sleeping_mask`) remains disabled until Phase 2.
+3. **H4 — Phase 2 Process-Local `dispatcher_mutex`:**
+   * `DoorbellDispatcher` remains disabled in Phase 1a. Phase 2 will protect `pending_ring_bitmap`, per-slot request metadata, `first_enqueue_ns`, and CV predicate under a single process-local `dispatcher_mutex` (with bounded enqueue wait and non-blocking UDP send outside the lock) to eliminate the W2/W3/E1/E2/E3 deadline-loss race.
+4. **H5 — Full Mapping Access `GatePin` & Single Retire Ownership:**
+   * Every external mapping access (`publish_sync`, `try_pop_filtered`, `try_enter_sleep`, `leave_sleep`, `try_claim_wake`, `publish_read_cursor`, `register_slot`, `reap_dead_instance`) acquires a `GatePin` before touching `shm_.raw()`.
+   * `retire_and_detach()` claims single ownership via `retire_claimed_` CAS and returns `RetireStatusV4::DEFERRED` without self-deadlocking if called from a thread holding a `GatePin` (e.g., self-callback).
+5. **H7 — Exclusive Creation (No Silent Unlink) & `host_epoch` Validation:**
+   * Default `create_as_host()` never unlinks existing objects (Linux `O_CREAT|O_EXCL`, Windows `ERROR_ALREADY_EXISTS`); administrative cleanup is isolated to `ShmMappingV4::admin_unlink_stale()`.
+   * `attach_as_peer()` enforces `expected_host_epoch` in addition to `init_state == READY`, `ring_state == RING_READY`, `version == 5`, `abi_flags`, `xml_config_fingerprint`, and mapped size bounds.

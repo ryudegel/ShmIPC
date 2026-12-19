@@ -39,3 +39,16 @@ Before connecting any production topic to `SHM4`, confirm and record:
 - [ ] **P0-06:** What is the callback latency budget and failure/retry contract of `Host::sendMsg()`?
 - [ ] **P0-10:** Are app-to-app updates sent directly or relayed via the Host, and how is upstream loopback deduplicated?
 - [ ] **P1-06 / P1-07:** Are any 32-bit legacy applications or Windows Session 0 service boundaries present?
+---
+
+## 4. v2.2 Safety-Fix Patch Verification Status
+
+| Item | Code Fix Applied | Linux Verified (`shm4_phase1a_test`) | Remaining / Next |
+| --- | --- | :---: | --- |
+| **H1 (Ticket / `seq_cst` / Retry `t->t+1`)** | `ShmRingV4.hpp` (`seq_cst` direct scan, saturation guard, metadata under `mutation_mtx`) | **PASS** (`R01, R05, R19-a`) | Phase 2 Hint optimization |
+| **H2 (Option A `mutation_mtx` + 128B Idempotent Journal)** | `ShmRingV4.hpp` (ABI v5, `recover_both_journals_unlocked`, `RING_POISONED`) | **PASS** (`R21-a/b/c/d` via real `fork()`/`_Exit(99)` `EOWNERDEAD` & `ENOTRECOVERABLE`) | Add Windows child-process `WAIT_ABANDONED` test |
+| **H3 (Linearized Registration + Conservative Pop)** | `ShmRingV4.hpp` (`register_slot` & `try_pop_filtered` under `mutation_mtx`) | **PASS** (`R23-a/b/c`) | Phase 4 perf comparison vs lock-free reader |
+| **H4 (40B Wire + `dispatcher_mutex`)** | Spec v2.2 updated; disabled in Phase 1a | N/A (Phase 1b/2) | Implement in Phase 1b/2 |
+| **H5 (All-Path `GatePin` + Single Retire Owner)** | `ShmRingV4.hpp` (`GatePin` on all ops, `retire_claimed_` CAS, `DEFERRED`) | **PASS** (`R17-a, R26-a/b`) | Integrate with `DeferredRetireManager` in Phase 1b |
+| **H7 (No Silent Unlink + `host_epoch` Check)** | `ShmRingV4.hpp` (`admin_unlink_stale` separated, `expected_host_epoch`) | **PASS** (`R14, R27-a`) | Verify on Windows CI Gate |
+| **CI & MSVC `/W4 /WX`** | `ShmRingV4.hpp`, `PeerRegistryV4.hpp`, `.github/workflows/shmipc-ci.yml` | **PASS** (`-Wall -Wextra -Werror`) | Verify green Windows CI run on `safety-fix` branch |
