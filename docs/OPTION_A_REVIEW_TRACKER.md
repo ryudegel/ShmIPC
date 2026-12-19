@@ -1,0 +1,41 @@
+# ShmIPC Option A+ Architecture Review Tracker
+
+- **Updated:** 2026-12-19
+- **Current Gate Status:** **Gate 0a Specification Finalized (`CONDITIONAL GO` -> Ready for Phase 1a Prototype)** | **Production Deployment: NO-GO until Phase 4 & Integration Gate PASS**
+
+---
+
+## 1. Architecture Decision Record (ADR)
+
+| Decision | Selected Approach | Alternatives Evaluated | Rationale |
+| --- | --- | --- | --- |
+| **Multi-Ring Topology** | **Option A+:** Static XML port-mapped dedicated rings (~20 HF channels) + optional shared `ch0` + legacy UDP for ~900+ control/LF topics | Option B (2–3 frequency-tier rings), Option C (single shared ring) | 1:1 alignment with existing per-port network & consumer queue threads; eliminates cross-channel Windows `CreateMutex` writer contention; Option B retained as benchmark comparator in Phase 4 |
+| **SHM Layout** | **`SHM4` Variable-Capacity Offsets** (`slots_offset = 16,896 B`, `slot_stride = 2,112 B`, `SubscriberSlot = 128 B`) | Uniform 4,096 slots (`165.3 MiB`) | Cuts 20-ring shared memory by ~59% (`67.35 MiB`, or `71.49–75.62 MiB` with `ch0`), avoids two layout migrations, supports lazy per-channel mapping |
+| **Doorbell Transport** | **40-byte explicit wire frame over dedicated local (`127.0.0.1`) Doorbell UDP socket** | 1B/4B shared legacy UDP socket | Eliminates legacy packet framing collision risk and unifies 32-bit `slot_gen` + 64-bit `sleep_ticket` across SHM and wire |
+| **Crash Recovery** | **Separate `writer_mtx` & `registry_mtx` with independent journals + deferred `mark_consistent()` + common `RING_POISONED`** | Immediate `pthread_mutex_consistent()` on `EOWNERDEAD` | Prevents exposing partially written records or silent corruption on Linux & Windows |
+
+---
+
+## 2. Review Blocker Resolution Matrix (H1–H7)
+
+| Blocker | 2nd Review Finding | v2.1 Spec Resolution (`docs/OPTION_A_PLUS_DESIGN_SPEC.md`) | Verification Tests | Implementation Status |
+| :---: | --- | --- | --- | :---: |
+| **H1** | `sleeping_mask` false-negative race; same-generation re-sleep ABA; cursor ownership | 61-bit monotonic `sleep_ticket` + 3-bit `SlotState` single CAS; Phase 1 direct scan -> Phase 2 Publisher-Never-Clears hint protocol; CL1 isolated single-consumer cursor + kernel-confirmed `DEAD` reclamation | `R01, R05, R09, R16, R18, R19, R20` | Spec Complete / Pending Phase 1a–2 |
+| **H2** | `pthread_mutex_consistent()` called before repair; undefined commit point & batch ambiguity; Windows poison gap | `RECOVERED_DIRTY` + `repair_after_writer_crash()` before `mark_consistent()`; single `write_seq` commit point; single-record journaled batch; common `RING_POISONED` flag | `R03, R04, R21, R22` | Spec Complete / Pending Phase 1a |
+| **H3** | Sleeping peer excluded from BP; cached BP vs membership race | Include all active non-stale peers (`AWAKE/SLEEPING/WAKING`) in `RingWide` BP; 10% threshold triggers async re-wake only; in-lock `membership_epoch` + `hard_limit` revalidation | `R15, R23` | Spec Complete / Pending Phase 1a–1b |
+| **H4** | 48-bit vs 32-bit `slot_gen` mismatch; blanket 250ms timeout regression; worker lost-pending race | 40B explicit wire (`32-bit slot_gen` + `64-bit sleep_ticket`); dedicated loopback socket; per-channel `idle_timeout_ms` A/B (`50/100/200/250ms`); 64-ring clear-before-swap `DoorbellDispatcher` | `R08, R24, R25, R28` | Spec Complete / Pending Phase 1b–3 |
+| **H5** | `shared_ptr` alone does not prevent `detach()` during in-flight publish; self-callback delete semantics | `in_flight_gate` (RETIRING bit + active counter + quiescence wait) + per-ring cancel/drain + `DeferredRetireManager` | `R13, R17, R26` | Spec Complete / Pending Phase 1b–2 |
+| **H6** | Unverified external store/middleware contracts (order, versionless snapshot, PK lifetime, failure contract, loopback) | Strict Gate 0b allowlist; forbid payload replay on versionless stores; remove 1s PK retention assumption; no full-UDP replay after partial delivery | `R10, R11, R12, R29, R30` | Pending Gate 0b External Verification |
+| **H7** | `SHM3`/`SHM4` naming overlap; creation races; unverified `sizeof` & 32/64-bit ABI | `shm_mpmc_v4_*` isolated names; `EMPTY->INITIALIZING->READY` state machine; `O_EXCL`/`ERROR_ALREADY_EXISTS` + size/overflow checks; exact 512B/128B/2112B byte layout | `R14, R27` | Spec Complete / Pending Phase 1a |
+
+---
+
+## 3. Gate 0b External Integration Checklist (Before Production Topic Allowlisting)
+
+Before connecting any production topic to `SHM4`, confirm and record:
+- [ ] **P0-01:** Do `DATA`, `DELETE/DISPOSE`, and `PK_REF` travel through the same `Host::sendMsg()` channel?
+- [ ] **P0-02:** Does the external shared store provide a consistent snapshot and monotonic `data_version`?
+- [ ] **P0-03:** How does the external shared store protect `>2KB` PK records against mid-read overwrite?
+- [ ] **P0-06:** What is the callback latency budget and failure/retry contract of `Host::sendMsg()`?
+- [ ] **P0-10:** Are app-to-app updates sent directly or relayed via the Host, and how is upstream loopback deduplicated?
+- [ ] **P1-06 / P1-07:** Are any 32-bit legacy applications or Windows Session 0 service boundaries present?
