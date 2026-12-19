@@ -1,6 +1,6 @@
 # ShmIPC Option A+ Multi-Ring Architecture Specification (Gate 0a)
 
-- **Revision:** v2.4 (Safety-Fix Edition — Existing Host Exit-Detection Integration & Private Proof)
+- **Revision:** v2.6-lite (Phase 1a Freeze Edition — Bounded 1s Tick, Lifecycle Hardening & Static Ring Contract)
 - **Date:** 2026-12-19
 - **Baseline:** `ShmIPC` `main` (`f9610b170fc91560e8eeb20b6f16becbdd63c435`, IPC core v3.4)
 - **Scope:** Gate 0a pure-IPC design specification (`SHM4` variable-capacity multi-ring, `PeerRegistry`, `sleep_word` CAS, independent crash journals, `DoorbellDispatcher`, `in_flight_gate` retirement, and 3-way verification plan).
@@ -320,7 +320,7 @@ This addendum records the mandatory v2.2 design updates addressing all `REMAININ
 1. **Private Proof Issuance & No Public Bypass (P0-1, `R01-b2`):**
    * `PeerRegistryV4::mark_dead_pending_reap_internal()`, `mark_unknown_internal()`, and `finalize_reaped_internal()` are strictly `private` (friend-restricted to `HostWatchdogV4` / `HostCleanupManagerV4`).
    * Custom mock process inspectors are compiled **only** under `#ifdef SHM4_ENABLE_TEST_HOOKS`; production builds exclusively verify OS kernel exit status before issuing `DeadPeerProofV4`.
-   * Existing production Host 1-second exit detection invokes `notify_confirmed_exit()` + `sweep_once()` (no new watchdog thread or timer is added to the production Host).
+   * Existing production Host 1-second exit detection invokes `notify_confirmed_exit()` + `retry_pending_only()` (no new watchdog thread or timer is added to the production Host).
 2. **Pre-Publication OS Identity Capture (P0-2, `R01-c2`):**
    * `register_peer()` captures OS process identity (`pidfd`/`starttime` on Linux, `HANDLE`/`GetProcessTimes` on Windows) **before** publishing `ALIVE` in central SHM, rejecting `pid == 0` or invalid/dead PIDs immediately and serializing with cleanup sweeps.
 3. **Strong-Reference Ring Lifetime & Thread-Safe Stats (P0-3, `R01-g2`):**
@@ -330,3 +330,35 @@ This addendum records the mandatory v2.2 design updates addressing all `REMAININ
    * `ShmRingV4Bus::attach_as_peer()` and `PeerRegistryV4::attach_as_peer()` require non-zero `expected_host_epoch` and reject mismatched epochs.
 5. **Central Registry Owner-Death & `is_attached()` Hardening (P0-5, P0-6, `R21-reg`):**
    * Added real child-process `R21-reg` (`CentralRegJournalV4` `TX_IN_PROGRESS` crash -> fail-closed `RegStateV4::POISONED`), `R01-a2` (real child exiting while attached to 2 rings -> default OS inspector reaps both), Windows `WaitForSingleObject` / `GetExitCodeProcess` verification, and atomic `mapped_ready_` flag in `ShmRingV4Bus::is_attached()`.
+---
+
+## 7. Revision v2.5 Addendum — F0–F5 Blocker Fixes & Full Test Restoration
+
+1. **F0 (Linux GCC `-Werror=unused-result` Fix):**
+   * Replaced `(void)::write(...)` in `test/shm4_phase1a_test.cpp` with `write_all_fd()` / `read_all_fd()` handling `EINTR` and exact byte-count verification; verified under `-D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror`.
+2. **F1 & F2 (Domain-Wide Pending Ring Snapshot & Immutable `track_ring`):**
+   * `HostWatchdogV4::track_ring()` returns `bool` and rejects cross-domain rings, wrong `host_epoch`, and duplicate/replacement `ring_id` registrations.
+   * `notify_confirmed_exit()` and `sweep_once()` snapshot **all** tracked domain rings by exact `std::shared_ptr<ShmRingV4Bus>` into `pending_ring_ptrs` so empty or partial registration `ring_ids` can never cause false `DEAD_REAPED`.
+3. **F3 (Dedicated Cleanup-Only API for Existing Host Exit Detector):**
+   * Added `HostWatchdogV4::retry_pending_only(ring_lock_timeout_ms, max_peers_per_call)` to process only `DEAD_PENDING_REAP` peers without running any OS process scan. Removed unimplemented `HostCleanupManagerV4` friend declarations.
+4. **F4 (`host_epoch == 0` Rejection & Pre-Publication ALIVE Check):**
+   * `ShmRingV4Bus::create_as_host()` and `PeerRegistryV4::create_as_host()` both reject `host_epoch == 0`.
+   * `HostWatchdogV4::register_peer()` verifies both valid OS identity capture AND `inspect_os_process_identity_v4() == ALIVE` before publishing `ALIVE`.
+5. **F5 (`LifecycleStateV4` Atomic State Machine & Per-Bus TLS Gate Depth):**
+   * Replaced `mapped_ready_` / `retire_claimed_` / raw pointer checks in `retire_and_detach()` and `complete_deferred_retire()` with a single atomic `LifecycleStateV4` (`DETACHED -> READY -> RETIRING -> DEFERRED|FINALIZING -> DETACHED`) and per-bus fixed TLS depth table (`16` entries, zero heap allocation).
+6. **Full Test Suite Restoration & Cross-Platform `R01-a2`:**
+   * Restored all 7 test groups including full BasicIO metadata, R14/R27 size/fingerprint/`INITIALIZING`, R01 `UNKNOWN` preservation & R19-a ticket retry, R23 linearized registration & R01-h live STALE, R21 post-poison publish & exact exit code (`99`) verification, R26 concurrent double retire, and Windows `CreateProcessA` `CREATE_SUSPENDED` 2-ring real child exit (`--child-two-rings`).
+---
+
+## 8. Revision v2.6-lite Addendum — Phase 1a Safety Freeze
+
+1. **Static Ring Immutability Contract (P0-1):**
+   * All static XML rings are created and registered via `track_ring()` during Host startup before applications attach, and remain immutable until full Host shutdown. `untrack_ring()` is restricted to `#ifdef SHM4_ENABLE_TEST_HOOKS`.
+2. **Lifecycle & Gate Hardening (P0-2):**
+   * Added `LifecycleStateV4::INITIALIZING` with `DETACHED -> INITIALIZING` CAS and rollback on failure; `gate_state_` defaults to closed (`kRetiringBit`) until `READY`.
+   * `complete_deferred_retire()` rejects calls while the current thread holds a `GatePin` (`thread_gate_depth_get(this) > 0`), preventing self-deadlock without mutating state.
+   * `cached_host_epoch_` is atomic; TLS pin-table saturation (16 buses) rolls back `leave_gate()` and fails `GatePin` acquisition safely.
+   * Normal process exit relies on Host 1-second exit detection to reclaim any residual slot if `detach_slot_serialized()` times out; live-process IPC-only detach is out of operational scope.
+3. **Bounded Host 1-Second Tick Cleanup (P0-3):**
+   * `retry_pending_only(ring_lock_timeout_ms, max_budget_ms, max_peers_per_call)` enforces a configurable `steady_clock` elapsed-time budget, clamps individual ring and central registry lock waits to remaining budget, and schedules pending peers in fair round-robin order (`std::deque`).
+   * `notify_confirmed_exit()` is idempotent on already-pending peers and uses a bounded central registry lock timeout (`50 ms` default).

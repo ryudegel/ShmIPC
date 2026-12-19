@@ -77,3 +77,26 @@ Before connecting any production topic to `SHM4`, confirm and record:
 | **P0-4 (Mandatory `expected_host_epoch` + full restart)** | `ShmRingV4.hpp`, `PeerRegistryV4.hpp` (reject `epoch == 0`) | **PASS** (`R27-restart1/5`) | Pending CI run |
 | **P0-5 (Central Registry real crash + 2-ring real child exit)** | `test/shm4_phase1a_test.cpp` (`R01-a2`, `R21-reg`, Windows exit-code check) | **PASS** (`6/6` groups) | Pending CI run |
 | **P0-6 (`mapped_ready_` in `is_attached()` + v2.4 docs)** | `ShmRingV4.hpp`, `docs/` | **PASS** (`R17-a/R26`) | Pending CI run |
+---
+
+## 7. v2.5 Blocker Resolution Status (F0–F5)
+
+| Blocker | Code Fix Applied | Local Linux (`-D_FORTIFY_SOURCE=2 -Werror`) | Windows CI Status |
+| --- | --- | :---: | :---: |
+| **F0 (GCC `unused-result`)** | `test/shm4_phase1a_test.cpp` (`write_all_fd` / `read_all_fd` with `EINTR`) | **PASS** | Pending CI run |
+| **F1 (Empty `ring_ids` false `DEAD_REAPED`)** | `PeerRegistryV4.hpp` (snapshot all tracked domain rings on exit) | **PASS** (`R01a2_F1_F3`) | Pending CI run |
+| **F2 (`ring_id` replacement false `AlreadyAbsent`)** | `PeerRegistryV4.hpp` (`track_ring` rejects cross-domain/wrong-epoch/duplicate) | **PASS** (`R01_F2_R19a`) | Pending CI run |
+| **F3 (Cleanup-only API without OS scan)** | `PeerRegistryV4.hpp` (`retry_pending_only(timeout, budget)`) | **PASS** (`R01a2_F1_F3`) | Pending CI run |
+| **F4 (`host_epoch=0` create & ALIVE check)** | `ShmRingV4.hpp`, `PeerRegistryV4.hpp` | **PASS** (`R14_R27_F4`) | Pending CI run |
+| **F5 (`LifecycleStateV4` + per-bus TLS depth)** | `ShmRingV4.hpp` (`DETACHED/READY/RETIRING/DEFERRED/FINALIZING`) | **PASS** (`R17a_R26_F5`) | Pending CI run |
+| **Test Restoration + Windows `R01-a2`** | `test/shm4_phase1a_test.cpp` (7/7 groups restored + `--child-two-rings`) | **PASS** (`7/7`) | Pending CI run |
+---
+
+## 8. v2.6-lite Phase 1a Freeze Verification Status
+
+| Item | Code Fix Applied | Local Linux (`-D_FORTIFY_SOURCE=2 -Werror`) | Windows CI Status |
+| --- | --- | :---: | :---: |
+| **P0-1 (Static ring contract, `untrack_ring` test-only)** | `PeerRegistryV4.hpp` (`#ifdef SHM4_ENABLE_TEST_HOOKS`) | **PASS** | Pending CI run |
+| **P0-2 (`INITIALIZING` CAS, default closed gate, self-pin guard, atomic epoch, TLS overflow reject)** | `ShmRingV4.hpp` | **PASS** (`R17a_R26_F5`, `V26Lite`) | Pending CI run |
+| **P0-3 (Elapsed budget, clamped lock wait, round-robin deque, idempotent `notify_confirmed_exit`)** | `PeerRegistryV4.hpp` | **PASS** (`V26Lite`) | Pending CI run |
+| **Docs & Comments (`retry_pending_only`, remove `HostCleanupManagerV4`)** | `docs/OPTION_A_PLUS_DESIGN_SPEC.md`, `PeerRegistryV4.hpp` | **PASS** (`8/8` groups) | Pending CI run |

@@ -143,6 +143,15 @@ enum class RetireStatusV4 : uint32_t {
     ALREADY_RETIRED = 2u
 };
 
+enum class LifecycleStateV4 : uint32_t {
+    DETACHED     = 0u,
+    INITIALIZING = 1u,
+    READY        = 2u,
+    RETIRING     = 3u,
+    DEFERRED     = 4u,
+    FINALIZING   = 5u
+};
+
 enum class ReapResultV4 : uint32_t {
     Reaped        = 0u,
     AlreadyAbsent = 1u,
@@ -154,7 +163,6 @@ enum class ReapResultV4 : uint32_t {
 
 class PeerRegistryV4;
 class HostWatchdogV4;
-class HostCleanupManagerV4;
 
 // Verified death proof: only PeerRegistryV4 / HostWatchdogV4 can construct a verified proof (P0-3)
 class DeadPeerProofV4 final {
@@ -170,7 +178,6 @@ public:
 private:
     friend class PeerRegistryV4;
     friend class HostWatchdogV4;
-    friend class HostCleanupManagerV4;
 
     static constexpr uint64_t kVerifiedMagic = 0xD3AD900F53484D34ULL;
 
@@ -700,17 +707,40 @@ public:
     ShmRingV4Bus(const ShmRingV4Bus&) = delete;
     ShmRingV4Bus& operator=(const ShmRingV4Bus&) = delete;
 
-    // Host exclusive creation (H7: never unlinks existing active object)
+    // Host exclusive creation (H7: never unlinks existing active object; P0-2: DETACHED->INITIALIZING CAS)
     bool create_as_host(const RingConfigV4& cfg,
                         uint64_t host_epoch,
                         uint64_t my_instance_id,
                         uint16_t my_data_port,
                         uint16_t my_doorbell_port) noexcept {
-        (void)retire_and_detach();
-        size_t total_bytes = 0u;
-        if (!compute_ring_total_bytes_v4(cfg.slot_count, total_bytes)) return false;
+        if (host_epoch == 0ULL) return false;
+        if (retire_and_detach() == RetireStatusV4::DEFERRED) return false;
 
+        // Exclusive initialization ownership (gate remains closed until READY)
+        uint32_t expected_lc = static_cast<uint32_t>(LifecycleStateV4::DETACHED);
+        if (!lifecycle_.compare_exchange_strong(expected_lc,
+                                                static_cast<uint32_t>(LifecycleStateV4::INITIALIZING),
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+            return false;
+        }
+        gate_state_.store(kRetiringBit, std::memory_order_release);
+
+        auto rollback_init = [this]() noexcept {
+            mutation_mtx_.close();
+            shm_.close();
+            cached_host_epoch_.store(0ULL, std::memory_order_release);
+            gate_state_.store(kRetiringBit, std::memory_order_release);
+            lifecycle_.store(static_cast<uint32_t>(LifecycleStateV4::DETACHED), std::memory_order_release);
+        };
+
+        size_t total_bytes = 0u;
+        if (!compute_ring_total_bytes_v4(cfg.slot_count, total_bytes)) {
+            rollback_init();
+            return false;
+        }
         if (!shm_.create_exclusive(cfg.domain_id, cfg.ring_id, total_bytes, cfg.use_global_namespace)) {
+            rollback_init();
             return false;
         }
 
@@ -757,7 +787,7 @@ public:
 
         if (!init_mutex(cfg, /*initialize_new=*/true)) {
             h->init_state.store(static_cast<uint32_t>(InitStateV4::FAILED), std::memory_order_release);
-            shm_.close();
+            rollback_init();
             return false;
         }
 
@@ -766,20 +796,22 @@ public:
         h->init_state.store(static_cast<uint32_t>(InitStateV4::READY), std::memory_order_release);
 
         cfg_ = cfg;
-        retire_claimed_.store(false, std::memory_order_release);
-        gate_state_.store(0ULL, std::memory_order_release);
-        mapped_ready_.store(true, std::memory_order_release);
+        cached_host_epoch_.store(header_raw()->host_epoch.load(std::memory_order_acquire), std::memory_order_release);
 
         if (my_instance_id != 0ULL) {
-            if (!register_slot(my_instance_id, my_data_port, my_doorbell_port)) {
-                (void)retire_and_detach();
+            if (!register_slot_pinned(my_instance_id, my_data_port, my_doorbell_port)) {
+                rollback_init();
                 return false;
             }
         }
+
+        // Open gate and publish READY atomically only after full initialization succeeds
+        gate_state_.store(0ULL, std::memory_order_release);
+        lifecycle_.store(static_cast<uint32_t>(LifecycleStateV4::READY), std::memory_order_release);
         return true;
     }
 
-    // Peer attach with strict header, host_epoch, ABI, fingerprint, and bounds validation (H7)
+    // Peer attach with strict header, host_epoch, ABI, fingerprint, and bounds validation (H7, P0-2)
     bool attach_as_peer(const RingConfigV4& cfg,
                         uint64_t my_instance_id,
                         uint16_t my_data_port,
@@ -787,64 +819,96 @@ public:
                         bool register_subscriber,
                         uint64_t expected_host_epoch) noexcept {
         if (expected_host_epoch == 0ULL) return false;
-        (void)retire_and_detach();
-        size_t expected_bytes = 0u;
-        if (!compute_ring_total_bytes_v4(cfg.slot_count, expected_bytes)) return false;
+        if (retire_and_detach() == RetireStatusV4::DEFERRED) return false;
 
+        uint32_t expected_lc = static_cast<uint32_t>(LifecycleStateV4::DETACHED);
+        if (!lifecycle_.compare_exchange_strong(expected_lc,
+                                                static_cast<uint32_t>(LifecycleStateV4::INITIALIZING),
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+            return false;
+        }
+        gate_state_.store(kRetiringBit, std::memory_order_release);
+
+        auto rollback_init = [this]() noexcept {
+            mutation_mtx_.close();
+            shm_.close();
+            cached_host_epoch_.store(0ULL, std::memory_order_release);
+            gate_state_.store(kRetiringBit, std::memory_order_release);
+            lifecycle_.store(static_cast<uint32_t>(LifecycleStateV4::DETACHED), std::memory_order_release);
+        };
+
+        size_t expected_bytes = 0u;
+        if (!compute_ring_total_bytes_v4(cfg.slot_count, expected_bytes)) {
+            rollback_init();
+            return false;
+        }
         if (!shm_.open_existing(cfg.domain_id, cfg.ring_id, expected_bytes, cfg.use_global_namespace)) {
+            rollback_init();
             return false;
         }
         if (!validate_header(cfg, shm_.mapped_bytes(), expected_host_epoch)) {
-            shm_.close();
+            rollback_init();
             return false;
         }
         if (!init_mutex(cfg, /*initialize_new=*/false)) {
-            shm_.close();
+            rollback_init();
             return false;
         }
 
         cfg_ = cfg;
-        retire_claimed_.store(false, std::memory_order_release);
-        gate_state_.store(0ULL, std::memory_order_release);
-        mapped_ready_.store(true, std::memory_order_release);
+        cached_host_epoch_.store(header_raw()->host_epoch.load(std::memory_order_acquire), std::memory_order_release);
 
         if (register_subscriber && my_instance_id != 0ULL) {
-            if (!register_slot(my_instance_id, my_data_port, my_doorbell_port)) {
-                (void)retire_and_detach();
+            if (!register_slot_pinned(my_instance_id, my_data_port, my_doorbell_port)) {
+                rollback_init();
                 return false;
             }
         }
+
+        gate_state_.store(0ULL, std::memory_order_release);
+        lifecycle_.store(static_cast<uint32_t>(LifecycleStateV4::READY), std::memory_order_release);
         return true;
     }
 
-    // H5: Single retire owner, self-pin deferred check, gate close -> quiesce -> detach -> unmap
+    // H5 (F5): Single atomic lifecycle state machine (READY -> RETIRING -> DEFERRED|FINALIZING -> DETACHED)
     RetireStatusV4 retire_and_detach() noexcept {
-        if (!shm_.raw()) return RetireStatusV4::ALREADY_RETIRED;
-
-        // Single retire ownership via CAS
-        bool expected_owner = false;
-        if (!retire_claimed_.compare_exchange_strong(expected_owner, true,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {
+        uint32_t expected = static_cast<uint32_t>(LifecycleStateV4::READY);
+        if (!lifecycle_.compare_exchange_strong(expected,
+                                                static_cast<uint32_t>(LifecycleStateV4::RETIRING),
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
             return RetireStatusV4::ALREADY_RETIRED;
         }
 
         // 1) Atomically close gate to block all new external accesses
         gate_state_.fetch_or(kRetiringBit, std::memory_order_seq_cst);
 
-        // 2) If current thread holds a GatePin (e.g., self-callback), defer instead of self-deadlock
-        if (thread_gate_depth() > 0u) {
+        // 2) Per-bus TLS gate depth check: defer if THIS bus is pinned by current thread
+        if (thread_gate_depth_get(this) > 0u) {
+            lifecycle_.store(static_cast<uint32_t>(LifecycleStateV4::DEFERRED), std::memory_order_release);
             return RetireStatusV4::DEFERRED;
         }
 
+        lifecycle_.store(static_cast<uint32_t>(LifecycleStateV4::FINALIZING), std::memory_order_release);
         finalize_retire_after_gate_closed();
         return RetireStatusV4::COMPLETED;
     }
 
-    // Called by DeferredRetireManager after the self-callback thread releases its GatePin
-    void complete_deferred_retire() noexcept {
-        if (!shm_.raw()) return;
+    // F5 / P0-2: Reject self-finalization while current thread holds a GatePin (no state mutation, no deadlock)
+    bool complete_deferred_retire() noexcept {
+        if (thread_gate_depth_get(this) > 0u) {
+            return false;
+        }
+        uint32_t expected = static_cast<uint32_t>(LifecycleStateV4::DEFERRED);
+        if (!lifecycle_.compare_exchange_strong(expected,
+                                                static_cast<uint32_t>(LifecycleStateV4::FINALIZING),
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+            return false;
+        }
         finalize_retire_after_gate_closed();
+        return true;
     }
 
     // ========================================================================
@@ -854,6 +918,10 @@ public:
     bool register_slot(uint64_t instance_id, uint16_t data_port, uint16_t doorbell_port) noexcept {
         GatePin pin(this);
         if (!pin) return false;
+        return register_slot_pinned(instance_id, data_port, doorbell_port);
+    }
+
+    bool register_slot_pinned(uint64_t instance_id, uint16_t data_port, uint16_t doorbell_port) noexcept {
         auto* h = header_raw();
         if (!h || instance_id == 0ULL) return false;
 
@@ -1429,17 +1497,25 @@ public:
     }
 
     // Test helper to simulate self-callback holding a GatePin while calling retire_and_detach()
-    RetireStatusV4 test_self_callback_retire() noexcept {
+    // and optionally verifying same-thread complete_deferred_retire() returns false without deadlocking
+    RetireStatusV4 test_self_callback_retire(bool* out_same_thread_complete_ok = nullptr) noexcept {
         GatePin pin(this);
         if (!pin) return RetireStatusV4::ALREADY_RETIRED;
-        return retire_and_detach();
+        auto st = retire_and_detach();
+        if (out_same_thread_complete_ok) {
+            *out_same_thread_complete_ok = complete_deferred_retire();
+        }
+        return st;
     }
 #endif
 
     // Diagnostics / Accessors (P0-6: all SHM reads protected by GatePin)
     bool     is_attached() const noexcept {
-        return mapped_ready_.load(std::memory_order_acquire) && (gate_state_.load(std::memory_order_acquire) & kRetiringBit) == 0ULL;
+        return lifecycle_.load(std::memory_order_acquire) == static_cast<uint32_t>(LifecycleStateV4::READY) &&
+               (gate_state_.load(std::memory_order_acquire) & kRetiringBit) == 0ULL;
     }
+    int      domain_id() const noexcept { return cfg_.domain_id; }
+    uint64_t host_epoch() const noexcept { return cached_host_epoch_.load(std::memory_order_acquire); }
     bool     is_poisoned() noexcept {
         GatePin pin(this);
         if (!pin) return true;
@@ -1489,19 +1565,61 @@ public:
 private:
     static constexpr uint64_t kRetiringBit = 1ULL << 63;
 
-    static uint32_t& thread_gate_depth() noexcept {
-        thread_local uint32_t depth = 0u;
-        return depth;
+    struct TlsBusDepthEntry {
+        const ShmRingV4Bus* bus   = nullptr;
+        uint32_t            depth = 0u;
+    };
+
+    static TlsBusDepthEntry* thread_gate_table() noexcept {
+        thread_local TlsBusDepthEntry tbl[16] {};
+        return tbl;
+    }
+
+    static bool thread_gate_depth_inc(const ShmRingV4Bus* bus) noexcept {
+        auto* tbl = thread_gate_table();
+        int free_idx = -1;
+        for (int i = 0; i < 16; ++i) {
+            if (tbl[i].bus == bus) { ++tbl[i].depth; return true; }
+            if (tbl[i].bus == nullptr && free_idx < 0) free_idx = i;
+        }
+        if (free_idx >= 0) {
+            tbl[free_idx].bus = bus;
+            tbl[free_idx].depth = 1u;
+            return true;
+        }
+        return false; // P0-2: Refuse silent overflow when all 16 TLS slots are occupied
+    }
+
+    static void thread_gate_depth_dec(const ShmRingV4Bus* bus) noexcept {
+        auto* tbl = thread_gate_table();
+        for (int i = 0; i < 16; ++i) {
+            if (tbl[i].bus == bus) {
+                if (tbl[i].depth > 0u) --tbl[i].depth;
+                if (tbl[i].depth == 0u) tbl[i].bus = nullptr;
+                return;
+            }
+        }
+    }
+
+    static uint32_t thread_gate_depth_get(const ShmRingV4Bus* bus) noexcept {
+        auto* tbl = thread_gate_table();
+        for (int i = 0; i < 16; ++i) {
+            if (tbl[i].bus == bus) return tbl[i].depth;
+        }
+        return 0u;
     }
 
     class GatePin final {
     public:
         explicit GatePin(ShmRingV4Bus* bus) noexcept : bus_(bus), ok_(bus && bus->try_enter_gate()) {
-            if (ok_) ++thread_gate_depth();
+            if (ok_ && !thread_gate_depth_inc(bus_)) {
+                bus_->leave_gate();
+                ok_ = false;
+            }
         }
         ~GatePin() {
             if (ok_) {
-                --thread_gate_depth();
+                thread_gate_depth_dec(bus_);
                 bus_->leave_gate();
             }
         }
@@ -1557,9 +1675,10 @@ private:
         if (my_slot_idx_ >= 0) {
             detach_slot_serialized();
         }
-        mapped_ready_.store(false, std::memory_order_release);
         mutation_mtx_.close();
         shm_.close();
+        cached_host_epoch_.store(0ULL, std::memory_order_release);
+        lifecycle_.store(static_cast<uint32_t>(LifecycleStateV4::DETACHED), std::memory_order_release);
     }
 
     bool init_mutex(const RingConfigV4& cfg, bool initialize_new) noexcept {
@@ -1856,10 +1975,10 @@ private:
     uint64_t                local_next_seq_   = 1ULL;
     uint32_t                pops_since_flush_ = 0u;
 
-    // H5: Single retire owner + in_flight_gate
-    std::atomic<bool>       mapped_ready_   {false};
-    std::atomic<bool>       retire_claimed_ {false};
-    std::atomic<uint64_t>   gate_state_ {0ULL};
+    // H5 (F5): Single atomic lifecycle state + in_flight_gate
+    std::atomic<uint64_t>   cached_host_epoch_ {0ULL};
+    std::atomic<uint32_t>   lifecycle_ {static_cast<uint32_t>(LifecycleStateV4::DETACHED)};
+    std::atomic<uint64_t>   gate_state_ {kRetiringBit}; // Closed by default until READY
     std::mutex              quiesce_mtx_;
     std::condition_variable quiesce_cv_;
 };
