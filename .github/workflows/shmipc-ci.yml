@@ -147,6 +147,9 @@ jobs:
           SHM4_BIN=./build/shm4_phase1a_test
           if [ "${RUNNER_OS}" = "Windows" ]; then SHM4_BIN=./build/Release/shm4_phase1a_test.exe; fi
           run_case "SHM4 Phase 1a safety-fix deterministic suite" "$SHM4_BIN"
+          SHM4_P1B_BIN=./build/shm4_phase1b_test
+          if [ "${RUNNER_OS}" = "Windows" ]; then SHM4_P1B_BIN=./build/Release/shm4_phase1b_test.exe; fi
+          run_case "SHM4 Phase 1b static 20-ring and 40B Doorbell suite" "$SHM4_P1B_BIN"
 
           run_case "Sync route Mixed Gate (HF SHM + LF UDP, single attempt)" \
             "$BIN" --role mixed --sync-route --domain 16 --hf-pubs 1 --hf-subs 8 --lf-subs 3 --idle-subs 3 \
