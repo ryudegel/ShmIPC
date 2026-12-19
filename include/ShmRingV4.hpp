@@ -1456,6 +1456,7 @@ private:
 
     bool init_mutexes(const RingConfigV4& cfg, bool initialize_new) noexcept {
 #ifdef _WIN32
+        (void)initialize_new;
         const std::string suffix = "_d" + std::to_string(cfg.domain_id) + "_p" + std::to_string(cfg.ring_id);
         return writer_mtx_.init_named("shm_mpmc_v4_wmtx" + suffix, cfg.use_global_namespace) &&
                registry_mtx_.init_named("shm_mpmc_v4_rmtx" + suffix, cfg.use_global_namespace);

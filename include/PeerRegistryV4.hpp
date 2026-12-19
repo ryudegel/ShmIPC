@@ -161,6 +161,11 @@ public:
         if (!hmap_) return false;
         region_ = static_cast<PeerRegistryRegionV4*>(::MapViewOfFile(hmap_, FILE_MAP_ALL_ACCESS, 0, 0, 0));
         if (!region_) { close(); return false; }
+        MEMORY_BASIC_INFORMATION mbi {};
+        if (::VirtualQuery(region_, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize < total) {
+            close();
+            return false;
+        }
 #else
         (void)use_global;
         fd_ = ::shm_open(("/" + base).c_str(), O_RDWR, 0666);
