@@ -65,3 +65,15 @@ Before connecting any production topic to `SHM4`, confirm and record:
 | **P0-5 (Central Registry fail-closed)** | `PeerRegistryV4.hpp` (`CentralRegJournalV4`, `RegStateV4::POISONED`, `admin_unlink_stale`) | **PASS** (`R27`) | Pending CI run |
 | **P0-6 (`GatePin` + `topic_filter` outside lock)** | `ShmRingV4.hpp` (`try_pop_filtered`, all accessors pinned) | **PASS** (`BasicIO`, `R17-a/R26`) | Pending CI run |
 | **P0-7 (Cross-platform real crash tests)** | `test/shm4_phase1a_test.cpp` (`fork()` + Windows `--child-crash` `CreateProcessA`) | **PASS** (`6/6` groups) | Pending CI run |
+---
+
+## 6. v2.4 Hardening Verification Status (P0-1..P0-6)
+
+| Item | Code Fix Applied | Linux Verified (`shm4_phase1a_test`) | Windows CI Status |
+| --- | --- | :---: | :---: |
+| **P0-1 (Private proof issuance, no mock in prod)** | `PeerRegistryV4.hpp` (`mark_dead_pending_reap_internal` private, `SHM4_ENABLE_TEST_HOOKS` guard) | **PASS** (`R01-b2`) | Pending CI run |
+| **P0-2 (Capture OS identity before ALIVE)** | `PeerRegistryV4.hpp` (`register_peer` pre-check + `sweep_mtx_` serialization) | **PASS** (`R01-c2`) | Pending CI run |
+| **P0-3 (`shared_ptr` ring tracking + safe `stats()`)** | `PeerRegistryV4.hpp` (`tracked_rings_` `shared_ptr`, lock-copied `stats()`) | **PASS** (`R01-d/e/f/g2`) | Pending CI run |
+| **P0-4 (Mandatory `expected_host_epoch` + full restart)** | `ShmRingV4.hpp`, `PeerRegistryV4.hpp` (reject `epoch == 0`) | **PASS** (`R27-restart1/5`) | Pending CI run |
+| **P0-5 (Central Registry real crash + 2-ring real child exit)** | `test/shm4_phase1a_test.cpp` (`R01-a2`, `R21-reg`, Windows exit-code check) | **PASS** (`6/6` groups) | Pending CI run |
+| **P0-6 (`mapped_ready_` in `is_attached()` + v2.4 docs)** | `ShmRingV4.hpp`, `docs/` | **PASS** (`R17-a/R26`) | Pending CI run |

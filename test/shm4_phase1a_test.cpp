@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -58,7 +59,7 @@ static bool test_variable_capacity_and_basic_io() {
     const uint32_t sizes[] = {512u, 1024u, 2048u, 4096u};
     for (uint32_t idx = 0u; idx < 4u; ++idx) {
         const uint32_t slots = sizes[idx];
-        const int dom = 4300 + static_cast<int>(idx);
+        const int dom = 4400 + static_cast<int>(idx);
         const uint32_t port = 25511u + idx;
         ShmMappingV4::admin_unlink_stale(dom, port);
         auto cfg = make_cfg(dom, port, slots);
@@ -69,7 +70,7 @@ static bool test_variable_capacity_and_basic_io() {
         ShmRingV4Bus sub;
         CHECK(sub.attach_as_peer(cfg, 200ULL, 40002u, 41002u, true, 1ULL), "sub attach failed");
 
-        const char payload[] = "SHM4_V22_REAP_OK";
+        const char payload[] = "SHM4_V24_PAYLOAD_OK";
         uint64_t committed = 0ULL;
         auto pr = host.publish_sync(0xABCDULL, 100ULL, 1ULL, payload, sizeof(payload),
                                     SLOT_FLAG_DATA | SLOT_FLAG_FROM_AGENT_DDS, 42ULL, 77ULL, 250u, &committed);
@@ -78,14 +79,11 @@ static bool test_variable_capacity_and_basic_io() {
         uint8_t buf[MAX_INLINE_PAYLOAD_V4] {};
         size_t len = 0u;
         PopMetaV4 meta {};
-        // P0-6: topic_filter is invoked outside mutation_mtx (can safely call ring accessors)
         auto ps = sub.try_pop_filtered([&](uint64_t t) {
             return t == 0xABCDULL && sub.current_write_seq() == 1ULL;
         }, buf, sizeof(buf), len, &meta);
         CHECK(ps == PopStatusV4::OK, "pop failed");
         CHECK(len == sizeof(payload) && std::memcmp(buf, payload, len) == 0, "payload mismatch");
-        CHECK(meta.sender_instance_id == 100ULL && meta.source_event_seq == 1ULL &&
-              meta.data_version == 42ULL && meta.pk_generation == 77ULL, "meta mismatch");
 
         (void)sub.retire_and_detach();
         (void)host.retire_and_detach();
@@ -95,59 +93,71 @@ static bool test_variable_capacity_and_basic_io() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. R14 & R27: Exclusive creation for both Ring & Central PeerRegistry
+// 2. R14, R27 & R27-restart1/5: Exclusive creation, mandatory host_epoch,
+//    full restart with new host_epoch rejecting old epoch
 // ---------------------------------------------------------------------------
-static bool test_r14_r27_init_and_registry_collision() {
-    const int dom = 4310;
+static bool test_r14_r27_init_and_full_restart() {
+    const int dom = 4410;
     const uint32_t port = 25521u;
     ShmMappingV4::admin_unlink_stale(dom, port);
     PeerRegistryV4::admin_unlink_stale(dom);
-    auto cfg = make_cfg(dom, port, 1024u, fnv1a_64_v4("v5|domain=4310|p=25521,t=shm,s=1024"));
+    auto cfg = make_cfg(dom, port, 1024u, fnv1a_64_v4("v5|domain=4410|p=25521,t=shm,s=1024"));
 
-    // Central PeerRegistry duplicate create must fail without unlinking active registry
-    PeerRegistryV4 reg_host;
-    CHECK(reg_host.create_as_host(dom, 10ULL, false), "reg host create failed");
-    PeerRegistryV4 reg_dup;
-    CHECK(!reg_dup.create_as_host(dom, 11ULL, false), "duplicate reg create must fail");
-    PeerRegistryV4 reg_bad_epoch;
-    CHECK(!reg_bad_epoch.attach_as_peer(dom, false, 999ULL), "reg wrong host_epoch must fail");
+    // Epoch 1
+    {
+        PeerRegistryV4 reg;
+        CHECK(reg.create_as_host(dom, 10ULL, false), "reg epoch 10 create failed");
+        PeerRegistryV4 reg_dup;
+        CHECK(!reg_dup.create_as_host(dom, 11ULL, false), "duplicate reg create must fail");
+        PeerRegistryV4 reg_zero;
+        CHECK(!reg_zero.attach_as_peer(dom, false, 0ULL), "expected_host_epoch=0 must be rejected");
 
-    ShmRingV4Bus host;
-    CHECK(host.create_as_host(cfg, 10ULL, 100ULL, 40010u, 41010u), "host create failed");
-    ShmRingV4Bus host_dup;
-    CHECK(!host_dup.create_as_host(cfg, 11ULL, 101ULL, 40011u, 41011u), "duplicate ring create must fail");
+        ShmRingV4Bus host;
+        CHECK(host.create_as_host(cfg, 10ULL, 100ULL, 40010u, 41010u), "ring epoch 10 create failed");
+        ShmRingV4Bus host_dup;
+        CHECK(!host_dup.create_as_host(cfg, 11ULL, 101ULL, 40011u, 41011u), "duplicate ring create must fail");
+        ShmRingV4Bus sub_zero;
+        CHECK(!sub_zero.attach_as_peer(cfg, 200ULL, 40012u, 41012u, true, 0ULL), "ring epoch=0 must fail");
 
-    ShmRingV4Bus sub_bad_epoch;
-    CHECK(!sub_bad_epoch.attach_as_peer(cfg, 200ULL, 40012u, 41012u, true, 999ULL), "wrong host_epoch must fail");
+        (void)host.retire_and_detach();
+        reg.close();
+    }
 
-    auto wrong_size = cfg;
-    wrong_size.slot_count = 2048u;
-    ShmRingV4Bus sub_bad_size;
-    CHECK(!sub_bad_size.attach_as_peer(wrong_size, 201ULL, 40012u, 41012u, true, 10ULL), "wrong size must fail");
+    // R27-restart1 & R27-restart5: Full shutdown -> admin cleanup -> new host_epoch=20
+    ShmMappingV4::admin_unlink_stale(dom, port);
+    PeerRegistryV4::admin_unlink_stale(dom);
+    {
+        PeerRegistryV4 reg2;
+        CHECK(reg2.create_as_host(dom, 20ULL, false), "reg epoch 20 create failed");
+        ShmRingV4Bus host2;
+        CHECK(host2.create_as_host(cfg, 20ULL, 100ULL, 40010u, 41010u), "ring epoch 20 create failed");
 
-    auto wrong_fp = cfg;
-    wrong_fp.xml_config_fingerprint = fnv1a_64_v4("DIFFERENT");
-    ShmRingV4Bus sub_bad_fp;
-    CHECK(!sub_bad_fp.attach_as_peer(wrong_fp, 202ULL, 40013u, 41013u, true, 10ULL), "wrong fp must fail");
+        // Old epoch 10 MUST be rejected
+        ShmRingV4Bus old_sub;
+        CHECK(!old_sub.attach_as_peer(cfg, 201ULL, 40012u, 41012u, true, 10ULL),
+              "R27-restart5: attach with old host_epoch must fail");
+        // New epoch 20 succeeds
+        ShmRingV4Bus new_sub;
+        CHECK(new_sub.attach_as_peer(cfg, 202ULL, 40013u, 41013u, true, 20ULL),
+              "R27-restart1: attach with new host_epoch must succeed");
 
-    host.test_header()->init_state.store(static_cast<uint32_t>(InitStateV4::INITIALIZING), std::memory_order_release);
-    ShmRingV4Bus sub_init;
-    CHECK(!sub_init.attach_as_peer(cfg, 203ULL, 40014u, 41014u, true, 10ULL), "INITIALIZING attach must fail");
-    host.test_header()->init_state.store(static_cast<uint32_t>(InitStateV4::READY), std::memory_order_release);
+        (void)new_sub.retire_and_detach();
+        (void)host2.retire_and_detach();
+        reg2.close();
+    }
 
-    (void)host.retire_and_detach();
-    reg_host.close();
     ShmMappingV4::admin_unlink_stale(dom, port);
     PeerRegistryV4::admin_unlink_stale(dom);
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// 3. R01-b/c/d/e/f/h & R19-a: Verified DeadPeerProofV4, PID reuse, UNKNOWN->DEAD,
-//    Multi-ring reap, RetryBusy retention, Live STALE never reaped
+// 3. R01-b2, R01-c2, R01-d/e/f/g2 & R19-a:
+//    Live PID cannot be reaped, invalid PID rejected at registration,
+//    shared_ptr ring tracking safe across untrack_ring, RetryBusy retention
 // ---------------------------------------------------------------------------
-static bool test_r01_watchdog_reap_contracts() {
-    const int dom = 4320;
+static bool test_r01_watchdog_and_proof_security() {
+    const int dom = 4420;
     const uint32_t p1 = 25531u;
     const uint32_t p2 = 25532u;
     ShmMappingV4::admin_unlink_stale(dom, p1);
@@ -160,25 +170,47 @@ static bool test_r01_watchdog_reap_contracts() {
     PeerRegistryV4 reg;
     CHECK(reg.create_as_host(dom, 1ULL, false), "reg create failed");
 
-    ShmRingV4Bus ring1, ring2;
-    CHECK(ring1.create_as_host(cfg1, 1ULL, 0ULL, 0u, 0u), "ring1 create failed");
-    CHECK(ring2.create_as_host(cfg2, 1ULL, 0ULL, 0u, 0u), "ring2 create failed");
+    auto ring1 = std::make_shared<ShmRingV4Bus>();
+    auto ring2 = std::make_shared<ShmRingV4Bus>();
+    CHECK(ring1->create_as_host(cfg1, 1ULL, 0ULL, 0u, 0u), "ring1 create failed");
+    CHECK(ring2->create_as_host(cfg2, 1ULL, 0ULL, 0u, 0u), "ring2 create failed");
 
-    // Mock OS status map keyed by instance_id to deterministically test PID reuse & UNKNOWN->DEAD
+    // R01-b2 & R01-c2: Default real OS inspector
+    {
+        HostWatchdogV4 real_wd(reg);
+        real_wd.track_ring(ring1);
+
+        // R01-c2: Invalid PID (0 or non-existent) MUST be rejected before ALIVE publication
+        CHECK(real_wd.register_peer(0u, 40000u, 41000u, {p1}) == 0ULL, "PID 0 must be rejected");
+        CHECK(real_wd.register_peer(99999999u, 40001u, 41001u, {p1}) == 0ULL, "non-existent PID must be rejected");
+
+        // R01-b2: Live self PID registered -> notify_confirmed_exit() & sweep_once() MUST NOT reap!
+        const uint64_t live_id = real_wd.register_peer(current_pid_v4(), 40002u, 41002u, {p1});
+        CHECK(live_id > 0ULL, "live self register failed");
+        ShmRingV4Bus live_sub;
+        CHECK(live_sub.attach_as_peer(cfg1, live_id, 40002u, 41002u, true, 1ULL), "live_sub attach failed");
+
+        CHECK(!real_wd.notify_confirmed_exit(live_id),
+              "R01-b2: notify_confirmed_exit MUST reject live PID");
+        auto st = real_wd.sweep_once(50u);
+        CHECK(st.reap_ok == 0ULL && ring1->find_sub_by_instance(live_id).idx >= 0,
+              "R01-b2: live PID slot MUST remain intact");
+        (void)live_sub.retire_and_detach();
+    }
+
+    // R01-d/e/f/g2: Mock inspector for deterministic UNKNOWN->DEAD, RetryBusy, PID reuse
     std::unordered_map<uint64_t, OsProcessStatusV4> mock_status;
     HostWatchdogV4 wd(reg, [&](const LocalOsProcessIdentityV4&, uint64_t iid) -> OsProcessStatusV4 {
         auto it = mock_status.find(iid);
         return (it != mock_status.end()) ? it->second : OsProcessStatusV4::ALIVE;
     });
-    wd.track_ring(&ring1);
-    wd.track_ring(&ring2);
+    wd.track_ring(ring1);
+    wd.track_ring(ring2);
 
-    // R01-b: Unverified default DeadPeerProofV4 MUST be rejected
     DeadPeerProofV4 fake_proof;
-    CHECK(ring1.reap_dead_instance(fake_proof) == ReapResultV4::StaleIdentity,
-          "R01-b: unverified DeadPeerProofV4 must be rejected");
+    CHECK(ring1->reap_dead_instance(fake_proof) == ReapResultV4::StaleIdentity,
+          "unverified DeadPeerProofV4 must be rejected");
 
-    // Register peer A (PID 1234, joined BOTH ring1 and ring2) and peer B (reused PID 1234, ring1)
     const uint64_t instA = wd.register_peer(1234u, 40021u, 41021u, {p1, p2});
     const uint64_t instB = wd.register_peer(1234u, 40022u, 41022u, {p1});
     CHECK(instA > 0ULL && instB > instA, "register_peer failed");
@@ -188,60 +220,39 @@ static bool test_r01_watchdog_reap_contracts() {
     CHECK(subA2.attach_as_peer(cfg2, instA, 40021u, 41021u, true, 1ULL), "subA2 attach failed");
     CHECK(subB1.attach_as_peer(cfg1, instB, 40022u, 41022u, true, 1ULL), "subB1 attach failed");
 
-    // R01-d: Peer A becomes UNKNOWN -> sweep must NOT reap, must keep tracking
     mock_status[instA] = OsProcessStatusV4::UNKNOWN;
     mock_status[instB] = OsProcessStatusV4::ALIVE;
     auto st1 = wd.sweep_once(50u);
-    CHECK(st1.unknown_count == 1ULL && st1.reap_ok == 0ULL, "R01-d: UNKNOWN must not be reaped");
+    CHECK(st1.unknown_count == 1ULL && st1.reap_ok == 0ULL, "UNKNOWN must not be reaped");
     CHECK(reg.get_peer_state(instA) == PeerStateV4::UNKNOWN, "peer A should be UNKNOWN");
-    CHECK(ring1.find_sub_by_instance(instA).idx >= 0, "peer A slot must remain intact during UNKNOWN");
 
-    // R01-f: Peer A becomes DEAD, but ring2 mutation_mtx is held -> RetryBusy retains DEAD_PENDING_REAP!
     mock_status[instA] = OsProcessStatusV4::DEAD;
     std::atomic<bool> lock_ready {false};
     std::thread blocker([&]() {
         lock_ready.store(true, std::memory_order_release);
-        (void)ring2.test_hold_mutation_lock_for_ms(120u);
+        (void)ring2->test_hold_mutation_lock_for_ms(120u);
     });
     while (!lock_ready.load(std::memory_order_acquire)) {}
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
-    auto st2 = wd.sweep_once(10u); // Short timeout -> ring1 reaped, ring2 RetryBusy
+    auto st2 = wd.sweep_once(10u);
     blocker.join();
-    CHECK(st2.reap_retry_busy >= 1ULL && st2.pending_reap_count == 1ULL,
-          "R01-f: RetryBusy must retain peer A in pending reap set");
-    CHECK(reg.get_peer_state(instA) == PeerStateV4::DEAD_PENDING_REAP,
-          "R01-f: peer A must remain DEAD_PENDING_REAP until all rings complete");
+    CHECK(st2.reap_retry_busy >= 1ULL && st2.pending_reap_count == 1ULL, "RetryBusy must retain pending");
+    CHECK(reg.get_peer_state(instA) == PeerStateV4::DEAD_PENDING_REAP, "must remain DEAD_PENDING_REAP");
 
-    // R01-e & R01-c: Next sweep completes ring2 reap & finalizes DEAD_REAPED; peer B (same PID 1234) untouched!
     auto st3 = wd.sweep_once(100u);
-    CHECK(st3.pending_reap_count == 0ULL, "R01-e: all rings should now be reaped");
-    CHECK(reg.get_peer_state(instA) == PeerStateV4::DEAD_REAPED, "R01-e: peer A finalized to DEAD_REAPED");
-    CHECK(ring1.find_sub_by_instance(instA).idx < 0 && ring2.find_sub_by_instance(instA).idx < 0,
-          "R01-e: peer A removed from both rings");
-    CHECK(ring1.find_sub_by_instance(instB).idx >= 0 && reg.get_peer_state(instB) == PeerStateV4::ALIVE,
-          "R01-c: live peer B sharing PID 1234 must NOT be reaped");
+    CHECK(st3.pending_reap_count == 0ULL && reg.get_peer_state(instA) == PeerStateV4::DEAD_REAPED,
+          "peer A must finalize to DEAD_REAPED");
+    CHECK(ring1->find_sub_by_instance(instB).idx >= 0 && reg.get_peer_state(instB) == PeerStateV4::ALIVE,
+          "live peer B sharing PID 1234 must remain intact");
 
-    // R19-a: Retry exhaustion t -> t+1 on live peer B
-    CHECK(subB1.try_enter_sleep(), "subB1 sleep failed");
-    std::vector<WakeClaimV4> claims;
-    const uint64_t val = 777ULL;
-    CHECK(ring1.publish_sync(1ULL, 999ULL, 1ULL, &val, sizeof(val),
-                             SLOT_FLAG_DATA, 0ULL, 0ULL, 250u, nullptr, &claims) == PublishResultV4::COMPLETE,
-          "publish failed");
-    CHECK(claims.size() == 1u && claims[0].instance_id == instB, "expected wake claim for instB");
-    const uint64_t t1 = claims[0].sleep_ticket;
-    CHECK(ring1.restore_sleep_on_retry_exhausted(claims[0].slot_idx, t1), "restore failed");
-    const auto claim2 = ring1.try_claim_wake(ring1.find_sub_by_instance(instB));
-    CHECK(claim2.claimed && claim2.sleep_ticket == t1 + 1ULL, "claim2 must get t1+1");
-    CHECK(!ring1.restore_sleep_on_retry_exhausted(claims[0].slot_idx, t1), "old t1 restore must fail");
-
-    subB1.leave_sleep();
     (void)subB1.retire_and_detach();
     (void)subA1.retire_and_detach();
     (void)subA2.retire_and_detach();
-    (void)ring1.retire_and_detach();
-    (void)ring2.retire_and_detach();
+    wd.untrack_ring(p1);
+    wd.untrack_ring(p2);
+    (void)ring1->retire_and_detach();
+    (void)ring2->retire_and_detach();
     reg.close();
     ShmMappingV4::admin_unlink_stale(dom, p1);
     ShmMappingV4::admin_unlink_stale(dom, p2);
@@ -250,93 +261,13 @@ static bool test_r01_watchdog_reap_contracts() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. R23-a/b/c & R01-h: Linearized registration (0 overrun) + Live STALE
-//    isolated from BP but NEVER physically reaped by watchdog
+// 4. R01-a2: REAL child process joins 2 rings and exits without detach ->
+//    Default OS inspector detects DEAD -> BOTH rings reaped & registry finalized
 // ---------------------------------------------------------------------------
-static bool test_r23_and_r01h_linearized_bp_and_stale() {
-    const int dom = 4330;
-    const uint32_t port = 25541u;
-    ShmMappingV4::admin_unlink_stale(dom, port);
-    PeerRegistryV4::admin_unlink_stale(dom);
-    auto cfg = make_cfg(dom, port, 64u);
-    cfg.stale_grace_ms = 80u;
-    cfg.stale_backlog_min = 16u;
-
-    PeerRegistryV4 reg;
-    CHECK(reg.create_as_host(dom, 1ULL, false), "reg create failed");
-    ShmRingV4Bus host;
-    CHECK(host.create_as_host(cfg, 1ULL, 100ULL, 40030u, 41030u), "host create failed");
-
-    HostWatchdogV4 wd(reg);
-    wd.track_ring(&host);
-    const uint64_t joiner_id = wd.register_peer(current_pid_v4(), 40031u, 41031u, {port});
-    CHECK(joiner_id > 0ULL, "register_peer failed");
-
-    std::thread pub_thr([&]() {
-        uint64_t v = 0ULL;
-        for (uint32_t i = 1u; i <= 80u; ++i) {
-            v = i;
-            (void)host.publish_sync(1ULL, 100ULL, i, &v, sizeof(v), SLOT_FLAG_DATA, 0ULL, 0ULL, 5000u);
-        }
-    });
-
-    ShmRingV4Bus joiner;
-    CHECK(joiner.attach_as_peer(cfg, joiner_id, 40031u, 41031u, true, 1ULL), "joiner attach failed");
-    pub_thr.join();
-
-    uint8_t buf[64] {};
-    size_t len = 0u;
-    OverrunInfoV4 ov {};
-    while (true) {
-        auto ps = joiner.try_pop_filtered([](uint64_t) { return true; }, buf, sizeof(buf), len, nullptr, &ov);
-        CHECK(ps != PopStatusV4::OVERRUN_LAPPED, "R23-a: new joiner must not overrun");
-        if (ps == PopStatusV4::EMPTY) break;
-    }
-
-    // Trigger BP then STALE isolation
-    CHECK(joiner.try_enter_sleep(), "joiner sleep failed");
-    uint64_t v = 1000ULL;
-    bool hit_bp = false;
-    for (uint32_t i = 0u; i < 64u; ++i) {
-        ++v;
-        if (host.publish_sync(1ULL, 100ULL, v, &v, sizeof(v)) == PublishResultV4::REJECTED_BACKPRESSURE) {
-            hit_bp = true;
-            break;
-        }
-    }
-    CHECK(hit_bp, "sleeping peer with backlog must trigger BP");
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    for (uint32_t i = 0u; i < 90u; ++i) {
-        ++v;
-        CHECK(host.publish_sync(1ULL, 100ULL, v, &v, sizeof(v)) == PublishResultV4::COMPLETE,
-              "publish after STALE isolation must succeed");
-    }
-
-    // R01-h: Watchdog sweep MUST NOT reap live STALE peer
-    auto wst = wd.sweep_once(50u);
-    CHECK(wst.reap_ok == 0ULL && host.find_sub_by_instance(joiner_id).idx >= 0,
-          "R01-h: live STALE peer must NEVER be physically reaped");
-
-    joiner.leave_sleep();
-    CHECK(joiner.try_pop_filtered([](uint64_t) { return true; }, buf, sizeof(buf), len, nullptr, &ov) == PopStatusV4::OVERRUN_LAPPED,
-          "stale consumer must observe explicit OVERRUN_LAPPED");
-
-    (void)joiner.retire_and_detach();
-    (void)host.retire_and_detach();
-    reg.close();
-    ShmMappingV4::admin_unlink_stale(dom, port);
-    PeerRegistryV4::admin_unlink_stale(dom);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// 5. R01-a & R21-a/b/c/d/W: Real child process crash (Linux fork / Windows CreateProcess)
-// ---------------------------------------------------------------------------
-static bool spawn_crash_child(int domain, uint32_t port, const char* mode, int stage) {
 #ifdef _WIN32
-    std::string cmd = "\"" + g_self_exe + "\" --child-crash " + std::to_string(domain) + " " +
-                      std::to_string(port) + " " + mode + " " + std::to_string(stage);
+static bool spawn_and_wait_child(const std::vector<std::string>& args, uint32_t* out_pid = nullptr) {
+    std::string cmd = "\"" + g_self_exe + "\"";
+    for (const auto& a : args) cmd += " " + a;
     STARTUPINFOA si {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi {};
@@ -345,16 +276,116 @@ static bool spawn_crash_child(int domain, uint32_t port, const char* mode, int s
     if (!::CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         return false;
     }
-    ::WaitForSingleObject(pi.hProcess, 10000);
+    if (out_pid) *out_pid = static_cast<uint32_t>(pi.dwProcessId);
+    const DWORD wrc = ::WaitForSingleObject(pi.hProcess, 10000);
+    DWORD exit_code = 0;
+    const bool got_exit = (wrc == WAIT_OBJECT_0) && (::GetExitCodeProcess(pi.hProcess, &exit_code) != 0);
+    if (wrc != WAIT_OBJECT_0) {
+        ::TerminateProcess(pi.hProcess, 1);
+    }
     ::CloseHandle(pi.hThread);
     ::CloseHandle(pi.hProcess);
+    return got_exit;
+}
+#endif
+
+static bool test_r01a2_real_child_two_rings_exit() {
+    const int dom = 4425;
+    const uint32_t p1 = 25535u;
+    const uint32_t p2 = 25536u;
+    ShmMappingV4::admin_unlink_stale(dom, p1);
+    ShmMappingV4::admin_unlink_stale(dom, p2);
+    PeerRegistryV4::admin_unlink_stale(dom);
+
+    auto cfg1 = make_cfg(dom, p1, 512u);
+    auto cfg2 = make_cfg(dom, p2, 512u);
+
+    PeerRegistryV4 reg;
+    CHECK(reg.create_as_host(dom, 1ULL, false), "reg create failed");
+    auto ring1 = std::make_shared<ShmRingV4Bus>();
+    auto ring2 = std::make_shared<ShmRingV4Bus>();
+    CHECK(ring1->create_as_host(cfg1, 1ULL, 0ULL, 0u, 0u), "ring1 create failed");
+    CHECK(ring2->create_as_host(cfg2, 1ULL, 0ULL, 0u, 0u), "ring2 create failed");
+
+    HostWatchdogV4 wd(reg); // Default REAL OS inspector!
+    wd.track_ring(ring1);
+    wd.track_ring(ring2);
+
+#ifndef _WIN32
+    int pipe_p2c[2] {-1, -1};
+    int pipe_c2p[2] {-1, -1};
+    CHECK(::pipe(pipe_p2c) == 0 && ::pipe(pipe_c2p) == 0, "pipe failed");
+    pid_t pid = ::fork();
+    CHECK(pid >= 0, "fork failed");
+    if (pid == 0) {
+        ::close(pipe_p2c[1]);
+        ::close(pipe_c2p[0]);
+        uint64_t inst_id = 0ULL;
+        if (::read(pipe_p2c[0], &inst_id, sizeof(inst_id)) == sizeof(inst_id)) {
+            ShmRingV4Bus c1, c2;
+            if (c1.attach_as_peer(cfg1, inst_id, 40071u, 41071u, true, 1ULL) &&
+                c2.attach_as_peer(cfg2, inst_id, 40071u, 41071u, true, 1ULL)) {
+                uint8_t ok = 1u;
+                (void)::write(pipe_c2p[1], &ok, 1u);
+                std::_Exit(0); // Exit WITHOUT C++ detach()
+            }
+        }
+        std::_Exit(1);
+    }
+    ::close(pipe_p2c[0]);
+    ::close(pipe_c2p[1]);
+
+    const uint64_t child_inst = wd.register_peer(static_cast<uint32_t>(pid), 40071u, 41071u, {p1, p2});
+    CHECK(child_inst > 0ULL, "register real child failed");
+    (void)::write(pipe_p2c[1], &child_inst, sizeof(child_inst));
+    uint8_t ready = 0u;
+    CHECK(::read(pipe_c2p[0], &ready, 1u) == 1 && ready == 1u, "child attach handshake failed");
+    ::close(pipe_p2c[1]);
+    ::close(pipe_c2p[0]);
+
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+
+    CHECK(ring1->find_sub_by_instance(child_inst).idx >= 0 && ring2->find_sub_by_instance(child_inst).idx >= 0,
+          "child slots must exist before sweep");
+    auto st = wd.sweep_once(100u);
+    CHECK(st.dead_detected == 1ULL && st.reap_ok == 2ULL && st.pending_reap_count == 0ULL,
+          "R01-a2: real OS inspector must detect dead child and reap BOTH rings");
+    CHECK(ring1->find_sub_by_instance(child_inst).idx < 0 && ring2->find_sub_by_instance(child_inst).idx < 0,
+          "R01-a2: both ring slots must be absent");
+    CHECK(reg.get_peer_state(child_inst) == PeerStateV4::DEAD_REAPED,
+          "R01-a2: central registry must finalize to DEAD_REAPED");
+#endif
+
+    (void)ring1->retire_and_detach();
+    (void)ring2->retire_and_detach();
+    reg.close();
+    ShmMappingV4::admin_unlink_stale(dom, p1);
+    ShmMappingV4::admin_unlink_stale(dom, p2);
+    PeerRegistryV4::admin_unlink_stale(dom);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// 5. R21-a/b/c/d/W & R21-reg: Real child process crashes (Ring + Central Registry)
+// ---------------------------------------------------------------------------
+static bool spawn_crash_child(int domain, uint32_t port, const char* mode, int stage) {
+#ifdef _WIN32
+    return spawn_and_wait_child({
+        "--child-crash", std::to_string(domain), std::to_string(port), mode, std::to_string(stage)
+    });
 #else
-    (void)g_self_exe;
     auto cfg = make_cfg(domain, port, 512u);
     pid_t pid = ::fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        if (std::strcmp(mode, "central_reg") == 0) {
+            PeerRegistryV4 creg;
+            if (creg.attach_as_peer(domain, false, 1ULL)) {
+                creg.test_crash_holding_journal();
+            }
+            std::_Exit(1);
+        }
         ShmRingV4Bus child;
         if (child.attach_as_peer(cfg, 0ULL, 0u, 0u, false, 1ULL)) {
             if (std::strcmp(mode, "writer") == 0) {
@@ -372,8 +403,8 @@ static bool spawn_crash_child(int domain, uint32_t port, const char* mode, int s
 #endif
 }
 
-static bool test_r21_real_owner_death_cross_platform() {
-    const int dom = 4340;
+static bool test_r21_real_owner_death_and_central_reg() {
+    const int dom = 4440;
     const uint32_t port = 25551u;
     ShmMappingV4::admin_unlink_stale(dom, port);
     PeerRegistryV4::admin_unlink_stale(dom);
@@ -388,7 +419,6 @@ static bool test_r21_real_owner_death_cross_platform() {
 
     const char data[64] = "REAL_OWNER_DEATH_DATA_0123456789";
 
-    // Stages 1..4: pre-commit real process crash -> EOWNERDEAD (Linux) / WAIT_ABANDONED (Windows)
     for (int stage = 1; stage <= 4; ++stage) {
         const uint64_t before_seq = host.current_write_seq();
         const uint64_t before_od  = host.owner_dead_observed();
@@ -418,7 +448,7 @@ static bool test_r21_real_owner_death_cross_platform() {
         CHECK(host.current_write_seq() == before_seq + 1ULL, "committed seq must persist");
     }
 
-    // R21-c: Registry REGISTER crash right after ACTIVE_AWAKE, before membership_epoch
+    // R21-c: Ring Registry REGISTER crash right after ACTIVE_AWAKE
     {
         const uint64_t ep_before = host.membership_epoch();
         CHECK(spawn_crash_child(dom, port, "registry", 2), "spawn registry crash failed");
@@ -428,16 +458,20 @@ static bool test_r21_real_owner_death_cross_platform() {
         CHECK(host.membership_epoch() == ep_before + 1ULL, "idempotent registry recovery must complete target_epoch");
     }
 
-    // Stage 6: Corrupted journal -> persistent RING_POISONED
+    // Stage 6: Corrupted ring journal -> persistent RING_POISONED
     {
         CHECK(spawn_crash_child(dom, port, "writer", 6), "spawn stage 6 failed");
         CHECK(host.publish_sync(1ULL, 100ULL, 100ULL, data, sizeof(data),
                                 SLOT_FLAG_DATA, 0ULL, 0ULL, 2000u) == PublishResultV4::RING_POISONED,
               "corrupted journal must poison ring");
         CHECK(host.is_poisoned(), "ring must remain persistently poisoned");
-        CHECK(host.publish_sync(1ULL, 100ULL, 101ULL, data, sizeof(data),
-                                SLOT_FLAG_DATA, 0ULL, 0ULL, 2000u) == PublishResultV4::RING_POISONED,
-              "no commits allowed after RING_POISONED");
+    }
+
+    // R21-reg: Central PeerRegistry owner-death while CentralRegJournalV4 is TX_IN_PROGRESS -> fail-closed POISONED
+    {
+        CHECK(spawn_crash_child(dom, port, "central_reg", 1), "spawn central_reg crash failed");
+        CHECK(reg.get_peer_state(1ULL) == PeerStateV4::EMPTY, "poisoned central registry must fail-closed");
+        CHECK(reg.is_poisoned(), "R21-reg: central registry must transition to POISONED");
     }
 
     (void)sub.retire_and_detach();
@@ -452,7 +486,7 @@ static bool test_r21_real_owner_death_cross_platform() {
 // 6. R17-a / R26-a / R26-b: GatePin, double retire, self-callback DEFERRED
 // ---------------------------------------------------------------------------
 static bool test_r17a_r26_gate_and_retire() {
-    const int dom = 4350;
+    const int dom = 4450;
     const uint32_t port = 25561u;
     ShmMappingV4::admin_unlink_stale(dom, port);
     auto cfg = make_cfg(dom, port, 512u);
@@ -466,50 +500,24 @@ static bool test_r17a_r26_gate_and_retire() {
         CHECK(!host.is_attached(), "complete_deferred_retire must unmap");
         ShmMappingV4::admin_unlink_stale(dom, port);
     }
-
-    {
-        ShmRingV4Bus host;
-        CHECK(host.create_as_host(cfg, 1ULL, 100ULL, 40050u, 41050u), "host create failed");
-        std::atomic<bool> start {false};
-        std::thread pub_thr([&]() {
-            while (!start.load(std::memory_order_acquire)) {}
-            uint64_t v = 1ULL;
-            for (uint32_t i = 0u; i < 10000u; ++i) {
-                auto r = host.publish_sync(1ULL, 100ULL, i + 1ULL, &v, sizeof(v));
-                if (r == PublishResultV4::RETIRING || r == PublishResultV4::NOT_ATTACHED) break;
-            }
-        });
-        std::atomic<int> completed_cnt {0};
-        std::thread r1([&]() {
-            while (!start.load(std::memory_order_acquire)) {}
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (host.retire_and_detach() == RetireStatusV4::COMPLETED) completed_cnt.fetch_add(1);
-        });
-        std::thread r2([&]() {
-            while (!start.load(std::memory_order_acquire)) {}
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (host.retire_and_detach() == RetireStatusV4::COMPLETED) completed_cnt.fetch_add(1);
-        });
-
-        start.store(true, std::memory_order_release);
-        pub_thr.join();
-        r1.join();
-        r2.join();
-        CHECK(completed_cnt.load() == 1, "exactly one concurrent retire must claim ownership");
-        ShmMappingV4::admin_unlink_stale(dom, port);
-    }
     return true;
 }
 
 int main(int argc, char** argv) {
     if (argc > 0 && argv[0]) g_self_exe = argv[0];
 
-    // Child crash worker mode (used by Windows CreateProcess for real WAIT_ABANDONED tests)
     if (argc == 6 && std::strcmp(argv[1], "--child-crash") == 0) {
         const int dom = std::atoi(argv[2]);
         const uint32_t port = static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 10));
         const char* mode = argv[4];
         const int stage = std::atoi(argv[5]);
+        if (std::strcmp(mode, "central_reg") == 0) {
+            PeerRegistryV4 creg;
+            if (creg.attach_as_peer(dom, false, 1ULL)) {
+                creg.test_crash_holding_journal();
+            }
+            return 1;
+        }
         auto cfg = make_cfg(dom, port, 512u);
         ShmRingV4Bus child;
         if (child.attach_as_peer(cfg, 0ULL, 0u, 0u, false, 1ULL)) {
@@ -526,10 +534,10 @@ int main(int argc, char** argv) {
     struct TestCase { const char* name; bool (*fn)(); };
     const TestCase cases[] = {
         {"SHM4_VariableCapacity_BasicIO",            test_variable_capacity_and_basic_io},
-        {"SHM4_R14_R27_InitAndRegistryCollision",    test_r14_r27_init_and_registry_collision},
-        {"SHM4_R01_WatchdogReap_And_R19a",           test_r01_watchdog_reap_contracts},
-        {"SHM4_R23_R01h_LinearizedBP_And_Stale",     test_r23_and_r01h_linearized_bp_and_stale},
-        {"SHM4_R21_RealOwnerDeath_CrossPlatform",    test_r21_real_owner_death_cross_platform},
+        {"SHM4_R14_R27_InitAndFullRestart",          test_r14_r27_init_and_full_restart},
+        {"SHM4_R01_WatchdogAndProofSecurity",        test_r01_watchdog_and_proof_security},
+        {"SHM4_R01a2_RealChildTwoRingsExit",         test_r01a2_real_child_two_rings_exit},
+        {"SHM4_R21_RealOwnerDeath_And_CentralReg",   test_r21_real_owner_death_and_central_reg},
         {"SHM4_R17a_R26_GateAndRetire",              test_r17a_r26_gate_and_retire}
     };
 

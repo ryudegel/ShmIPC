@@ -154,6 +154,7 @@ enum class ReapResultV4 : uint32_t {
 
 class PeerRegistryV4;
 class HostWatchdogV4;
+class HostCleanupManagerV4;
 
 // Verified death proof: only PeerRegistryV4 / HostWatchdogV4 can construct a verified proof (P0-3)
 class DeadPeerProofV4 final {
@@ -169,6 +170,7 @@ public:
 private:
     friend class PeerRegistryV4;
     friend class HostWatchdogV4;
+    friend class HostCleanupManagerV4;
 
     static constexpr uint64_t kVerifiedMagic = 0xD3AD900F53484D34ULL;
 
@@ -766,6 +768,7 @@ public:
         cfg_ = cfg;
         retire_claimed_.store(false, std::memory_order_release);
         gate_state_.store(0ULL, std::memory_order_release);
+        mapped_ready_.store(true, std::memory_order_release);
 
         if (my_instance_id != 0ULL) {
             if (!register_slot(my_instance_id, my_data_port, my_doorbell_port)) {
@@ -781,8 +784,9 @@ public:
                         uint64_t my_instance_id,
                         uint16_t my_data_port,
                         uint16_t my_doorbell_port,
-                        bool register_subscriber = true,
-                        uint64_t expected_host_epoch = 0ULL) noexcept {
+                        bool register_subscriber,
+                        uint64_t expected_host_epoch) noexcept {
+        if (expected_host_epoch == 0ULL) return false;
         (void)retire_and_detach();
         size_t expected_bytes = 0u;
         if (!compute_ring_total_bytes_v4(cfg.slot_count, expected_bytes)) return false;
@@ -802,6 +806,7 @@ public:
         cfg_ = cfg;
         retire_claimed_.store(false, std::memory_order_release);
         gate_state_.store(0ULL, std::memory_order_release);
+        mapped_ready_.store(true, std::memory_order_release);
 
         if (register_subscriber && my_instance_id != 0ULL) {
             if (!register_slot(my_instance_id, my_data_port, my_doorbell_port)) {
@@ -1433,7 +1438,7 @@ public:
 
     // Diagnostics / Accessors (P0-6: all SHM reads protected by GatePin)
     bool     is_attached() const noexcept {
-        return shm_.raw() != nullptr && (gate_state_.load(std::memory_order_acquire) & kRetiringBit) == 0ULL;
+        return mapped_ready_.load(std::memory_order_acquire) && (gate_state_.load(std::memory_order_acquire) & kRetiringBit) == 0ULL;
     }
     bool     is_poisoned() noexcept {
         GatePin pin(this);
@@ -1552,6 +1557,7 @@ private:
         if (my_slot_idx_ >= 0) {
             detach_slot_serialized();
         }
+        mapped_ready_.store(false, std::memory_order_release);
         mutation_mtx_.close();
         shm_.close();
     }
@@ -1584,7 +1590,7 @@ private:
         if (h->max_subscribers != MAX_SUBSCRIBERS_V4) return false;
         if (h->abi_flags != compute_abi_flags_v4()) return false;
         if (cfg.xml_config_fingerprint != 0ULL && h->xml_config_fingerprint != cfg.xml_config_fingerprint) return false;
-        if (expected_host_epoch != 0ULL && h->host_epoch.load(std::memory_order_acquire) != expected_host_epoch) return false;
+        if (expected_host_epoch == 0ULL || h->host_epoch.load(std::memory_order_acquire) != expected_host_epoch) return false;
 
         size_t expected_bytes = 0u;
         if (!compute_ring_total_bytes_v4(h->slot_count, expected_bytes)) return false;
@@ -1851,6 +1857,7 @@ private:
     uint32_t                pops_since_flush_ = 0u;
 
     // H5: Single retire owner + in_flight_gate
+    std::atomic<bool>       mapped_ready_   {false};
     std::atomic<bool>       retire_claimed_ {false};
     std::atomic<uint64_t>   gate_state_ {0ULL};
     std::mutex              quiesce_mtx_;

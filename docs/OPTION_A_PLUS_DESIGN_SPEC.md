@@ -1,6 +1,6 @@
 # ShmIPC Option A+ Multi-Ring Architecture Specification (Gate 0a)
 
-- **Revision:** v2.3 (Safety-Fix Edition — Single mutation_mtx + Host 1s Watchdog & Verified Reap)
+- **Revision:** v2.4 (Safety-Fix Edition — Existing Host Exit-Detection Integration & Private Proof)
 - **Date:** 2026-12-19
 - **Baseline:** `ShmIPC` `main` (`f9610b170fc91560e8eeb20b6f16becbdd63c435`, IPC core v3.4)
 - **Scope:** Gate 0a pure-IPC design specification (`SHM4` variable-capacity multi-ring, `PeerRegistry`, `sleep_word` CAS, independent crash journals, `DoorbellDispatcher`, `in_flight_gate` retirement, and 3-way verification plan).
@@ -313,3 +313,20 @@ This addendum records the mandatory v2.2 design updates addressing all `REMAININ
    * Protected all SHM diagnostic accessors (`is_poisoned()`, `current_write_seq()`, `membership_epoch()`, `recovery_uncommitted_aborts()`, `owner_dead_observed()`) with `GatePin`, restricted raw `test_header()` to `SHM4_ENABLE_TEST_HOOKS`, and moved user `topic_filter(thash)` strictly outside `mutation_mtx_` in `try_pop_filtered()`.
 6. **Cross-Platform Child-Process Owner-Death Tests (`R21-W`):**
    * `test/shm4_phase1a_test.cpp` supports `--child-crash` mode via `CreateProcessA` on Windows (and `fork()` on Linux) to exercise real OS `WAIT_ABANDONED` / `EOWNERDEAD` and persistent `RING_POISONED` recovery.
+---
+
+## 6. Revision v2.4 Addendum — Existing Host Exit-Detection Integration & Proof Hardening
+
+1. **Private Proof Issuance & No Public Bypass (P0-1, `R01-b2`):**
+   * `PeerRegistryV4::mark_dead_pending_reap_internal()`, `mark_unknown_internal()`, and `finalize_reaped_internal()` are strictly `private` (friend-restricted to `HostWatchdogV4` / `HostCleanupManagerV4`).
+   * Custom mock process inspectors are compiled **only** under `#ifdef SHM4_ENABLE_TEST_HOOKS`; production builds exclusively verify OS kernel exit status before issuing `DeadPeerProofV4`.
+   * Existing production Host 1-second exit detection invokes `notify_confirmed_exit()` + `sweep_once()` (no new watchdog thread or timer is added to the production Host).
+2. **Pre-Publication OS Identity Capture (P0-2, `R01-c2`):**
+   * `register_peer()` captures OS process identity (`pidfd`/`starttime` on Linux, `HANDLE`/`GetProcessTimes` on Windows) **before** publishing `ALIVE` in central SHM, rejecting `pid == 0` or invalid/dead PIDs immediately and serializing with cleanup sweeps.
+3. **Strong-Reference Ring Lifetime & Thread-Safe Stats (P0-3, `R01-g2`):**
+   * `tracked_rings_` stores `std::shared_ptr<ShmRingV4Bus>` so concurrent `untrack_ring()` cannot cause UAF during reclamation sweeps. `stats()` returns a lock-protected snapshot copy.
+4. **Full-Restart Contract & Mandatory `expected_host_epoch` (P0-4, `R27-restart1/5`):**
+   * Full Host restart follows: `stop all apps -> confirm all exited -> reset SHM -> start Host (new host_epoch) -> start apps`. Cross-restart `DEAD_PENDING_REAP` persistence / Hot Restart is explicitly out of scope.
+   * `ShmRingV4Bus::attach_as_peer()` and `PeerRegistryV4::attach_as_peer()` require non-zero `expected_host_epoch` and reject mismatched epochs.
+5. **Central Registry Owner-Death & `is_attached()` Hardening (P0-5, P0-6, `R21-reg`):**
+   * Added real child-process `R21-reg` (`CentralRegJournalV4` `TX_IN_PROGRESS` crash -> fail-closed `RegStateV4::POISONED`), `R01-a2` (real child exiting while attached to 2 rings -> default OS inspector reaps both), Windows `WaitForSingleObject` / `GetExitCodeProcess` verification, and atomic `mapped_ready_` flag in `ShmRingV4Bus::is_attached()`.
